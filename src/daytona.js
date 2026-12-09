@@ -208,8 +208,7 @@ module.exports = { startJob, pollJob, deleteSandboxForJob, verifyToken };
 async function debugEgress() {
   const sandbox = await client().create({ snapshot: process.env.DAYTONA_SNAPSHOT || 'daytona-medium', ephemeral: true, autoStopInterval: 5 });
   try {
-    const cmd = ['www.youtube.com','youtubei.googleapis.com','rr1---sn.googlevideo.com','www.google.com','generativelanguage.googleapis.com']
-      .map(h => `echo -n "${h} "; curl -s -o /dev/null -m 8 -w "%{http_code}\\n" https://${h}/ || echo FAIL`).join('; ');
+    const cmd = 'node --version; python3 --version; pip3 --version; ffmpeg -version | head -1; ls /usr/local/lib/node_modules 2>/dev/null; npm --version';
     const r = await sandbox.process.executeCommand(cmd, undefined, undefined, 60);
     return String((r && (r.result || r.artifacts?.stdout)) || '');
   } finally { await sandbox.delete().catch(() => {}); }
