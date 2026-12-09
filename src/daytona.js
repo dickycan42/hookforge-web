@@ -50,6 +50,7 @@ async function startJob(job, project) {
     [new Date().toISOString(), job.id]);
   await db.run("UPDATE projects SET status='processing' WHERE id=?", [project.id]);
 
+  try {
   await sandbox.fs.createFolder('/tmp/engine', '755').catch(() => {});
   for (const name of ['hookclip.py', 'worker.py']) {
     const data = fs.readFileSync(path.join(ENGINE_DIR, name));
@@ -64,6 +65,10 @@ async function startJob(job, project) {
   console.log('[daytona] boot:', bootOut.slice(0, 500));
   if (bootOut.includes('NOT_RUNNING') || bootOut.includes('FAILED:')) {
     throw new Error('worker boot failed: ' + bootOut.replace(/\s+/g, ' ').slice(0, 250));
+  }
+  } catch (e) {
+    await sandbox.delete().catch(() => {});
+    throw e;
   }
   console.log('[daytona] sandbox ' + sandbox.id + ' started for job ' + job.id);
   return sandbox.id;
