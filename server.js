@@ -675,12 +675,10 @@ async function handle(req, res) {
       const ref = clip.file_path.slice(5);
       const n = await blobs.chunkCount(ref);
       if (!n) { res.writeHead(404); return res.end('not found'); }
-      const chunks = await blobs.getAll(ref);
-      const headers = { 'Content-Type': 'video/mp4',
-        'Content-Length': chunks.reduce((a, c) => a + (c ? c.length : 0), 0) };
+      const headers = { 'Content-Type': 'video/mp4' };
       if (dlMatch) headers['Content-Disposition'] = 'attachment; filename="hookforge-clip.mp4"';
       res.writeHead(200, headers);
-      for (const c of chunks) { if (c) res.write(c); }
+      for (let i = 0; i < n; i++) { const c = await blobs.getChunk(ref, i); if (c) res.write(c); }
       return res.end();
     }
     return sendFile(req, res, clip.file_path, dlMatch ? path.basename(clip.file_path) : null);

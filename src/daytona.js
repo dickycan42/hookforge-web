@@ -114,6 +114,7 @@ async function pollJob(job) {
       for (const c of status.clips) {
         const buf = await sandbox.fs.downloadFile(c.path);
         const key = String(c.key).replace(/[^\w-]/g, '');
+        await blobs.deleteRef(job.id + ':' + key);
         const CH = 2 * 1024 * 1024;
         for (let i = 0, idx = 0; i < buf.length; i += CH, idx++) {
           await blobs.putChunk(job.id + ':' + key, idx, buf.subarray(i, i + CH));
