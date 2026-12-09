@@ -43,6 +43,9 @@ async function startJob(job, project) {
       HF_TOPN: String(topn),
       HF_LANG: project.language_pref || 'auto',
       HF_YT_URL: project.source_type === 'link' ? String(project.source_url || '') : '',
+      // Throwaway-account cookies for link import inside the sandbox
+      // (never logged; sandbox is ephemeral and deleted after the job).
+      YT_COOKIES: project.source_type === 'link' ? (process.env.YT_COOKIES || '') : '',
       GEMINI_API_KEY: process.env.GEMINI_API_KEY || '',
     },
   });

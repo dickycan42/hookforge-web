@@ -38,7 +38,16 @@ def main():
                            capture_output=True, text=True)
         print(r.stdout[-2000:], r.stderr[-500:], flush=True)
         if r.returncode != 0:
-            fail("LINK_IMPORT_FAILED " + (r.stdout + r.stderr)[-250:])
+            # ytimport.mjs already wrote the precise diagnostic (with
+            # cause=) into status.json; do not overwrite it with a
+            # truncated log tail.
+            diag = ""
+            try:
+                with open(os.path.join(HERE, "status.json")) as f:
+                    diag = str(json.load(f).get("error") or "")
+            except Exception:
+                pass
+            fail(diag or ("LINK_IMPORT_FAILED " + (r.stdout + r.stderr)[-250:]))
     write_status({"state": "running", "stage": "ingest"})
     if not os.path.exists(inp) or os.path.getsize(inp) == 0:
         fail("input video is empty")
