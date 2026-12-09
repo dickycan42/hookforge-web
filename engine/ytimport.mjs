@@ -126,7 +126,7 @@ try {
     JSON.stringify({ duration: got.duration, via: got.via, height: got.height }));
   console.log('import done via', got.via, 'duration', got.duration);
 } catch (e) {
-  writeStatus({ state: 'failed', error: 'LINK_IMPORT_FAILED ' + String(e.message || e).slice(0, 200) });
+  writeStatus({ state: 'failed', error: 'LINK_IMPORT_FAILED ' + String(e.message || e).slice(0, 120) + ' cause=' + String(e.cause?.code || e.cause?.message || '').slice(0, 120) });
   console.error('import failed', e);
   process.exit(1);
 }
