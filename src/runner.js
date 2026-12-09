@@ -41,7 +41,7 @@ async function enqueue(jobId) {
       await daytona.startJob(job, project);
     } catch (e) {
       console.error('[runner] daytona start failed', e);
-      return failJob(job, project, 'Could not start the render worker (' + String(e && e.message || e).slice(0, 200) + '). Your quota was refunded in full; please try again soon.');
+      return failJob(job, project, 'Could not start the render worker [' + String(e && e.message || e).replace(/\s+/g, ' ').slice(0, 280) + ']. Your quota was refunded in full; please try again soon.');
     }
     return;
   }
