@@ -14,6 +14,8 @@ const runner = require('./src/runner');
 const blobs = require('./src/blobs');
 const daytona = require('./src/daytona');
 const { analyzeHook } = require('./src/hookscore');
+const legal = require('./src/legal');
+const demoClips = require('./src/demo-clips');
 
 const PORT = parseInt(process.env.PORT || '3100', 10);
 const WEB = __dirname;
@@ -31,6 +33,12 @@ try {
     duration: c.qa && c.qa.duration, text: String(c.text || '').split(/(?<=[.!?])\s/)[0] || '',
   }));
 } catch { DEMO_CLIPS = []; }
+{ /* embedded demo clips always: demo/ binaries do not ship with the repo */
+  DEMO_CLIPS = demoClips.CLIPS.map((c) => ({
+    file: c.file, score: c.score, reason_id: c.reason_id, reason_en: c.reason_en,
+    duration: c.duration, text: c.hook, poster: c.poster, embedded: true,
+  }));
+}
 
 /* ------------------------------ helpers ------------------------------ */
 function parseCookies(req) {
@@ -112,10 +120,10 @@ function landingPage(ctx) {
     <h2>${L('demo_title')}</h2><p class="sub">${L('demo_sub')}</p>
     <div class="clipgrid">${DEMO_CLIPS.map((c) => `
       <article class="clipcard">
-        <video controls preload="metadata" src="/demo/${esc(c.file)}"></video>
+        <video controls preload="none" playsinline ${c.poster ? `poster="${c.poster}"` : '' } src="/demo/${esc(c.file)}"></video>
         <div class="clipmeta">${scoreBadge(lang, c.score)}<span class="muted">${esc(fmtDur(lang, c.duration))}</span></div>
         <p class="hookline">“${esc(c.text)}”</p>
-        <p class="reason">${esc(c.reason)}</p>
+        <p class="reason">${esc(lang === 'id' ? (c.reason_id || c.reason) : (c.reason_en || c.reason))}</p>
       </article>`).join('')}
     </div>
   </section>` : '';
@@ -373,7 +381,7 @@ async function clipsPage(ctx, project) {
         <video controls preload="metadata" src="/media/clip/${c.id}"></video>
         <div class="clipmeta">${scoreBadge(lang, c.score)}<span class="muted">${L('clip_duration')}: ${esc(fmtDur(lang, c.duration_s))} · ${L('clip_range')}: ${esc(fmtDur(lang, c.start_s))}–${esc(fmtDur(lang, c.end_s))}</span></div>
         <p class="hookline">“${esc(c.hook_line)}”</p>
-        <p class="reason">${esc(c.reason)}</p>
+        <p class="reason">${esc(lang === 'id' ? (c.reason_id || c.reason) : (c.reason_en || c.reason))}</p>
         <a class="btn" href="/clips/${c.id}/download">${L('clip_download_mp4')}${c.size ? ' · ' + fmtSize(c.size) : ''}</a>
       </article>`).join('')}
     </div>
@@ -548,6 +556,8 @@ async function handle(req, res) {
   /* public */
   if (req.method === 'GET' && (pathname === '/' || pathname === '/id')) return sendHtml(landingPage(ctx));
   if (req.method === 'GET' && pathname === '/pricing') return sendHtml(layout({ ...ctx, title: t(lang, 'pricing_title'), body: pricingSection(ctx) }));
+  if (req.method === 'GET' && pathname === '/privacy') return sendHtml(layout({ ...ctx, title: legal.PRIVACY[lang].title, body: legal.legalPageBody(lang, legal.PRIVACY) }));
+  if (req.method === 'GET' && pathname === '/terms') return sendHtml(layout({ ...ctx, title: legal.TERMS[lang].title, body: legal.legalPageBody(lang, legal.TERMS) }));
   if (req.method === 'GET' && pathname === '/style.css') return sendFile(req, res, path.join(WEB, 'public', 'style.css'));
   if (req.method === 'GET' && pathname.startsWith('/public/')) {
     const f = path.join(WEB, pathname);
@@ -556,7 +566,23 @@ async function handle(req, res) {
   }
   if (req.method === 'GET' && pathname.startsWith('/demo/')) {
     const name = path.basename(pathname);
-    if (!DEMO_CLIPS.some((c) => c.file === name)) { res.writeHead(404); return res.end('not found'); }
+    const clip = DEMO_CLIPS.find((c) => c.file === name);
+    if (!clip) { res.writeHead(404); return res.end('not found'); }
+    if (clip.embedded) {
+      const buf = demoClips.getClip(name);
+      const range = /bytes=(\d*)-(\d*)/.exec(req.headers.range || '');
+      if (range) {
+        const start = range[1] ? parseInt(range[1], 10) : 0;
+        const end = range[2] ? Math.min(parseInt(range[2], 10), buf.length - 1) : buf.length - 1;
+        res.writeHead(206, { 'Content-Type': 'video/mp4', 'Accept-Ranges': 'bytes',
+          'Content-Range': `bytes ${start}-${end}/${buf.length}`, 'Content-Length': end - start + 1,
+          'Cache-Control': 'public, max-age=86400' });
+        return res.end(buf.subarray(start, end + 1));
+      }
+      res.writeHead(200, { 'Content-Type': 'video/mp4', 'Accept-Ranges': 'bytes',
+        'Content-Length': buf.length, 'Cache-Control': 'public, max-age=86400' });
+      return res.end(buf);
+    }
     return sendFile(req, res, path.join(DEMO_DIR, name));
   }
   if (req.method === 'POST' && pathname === '/interest') {

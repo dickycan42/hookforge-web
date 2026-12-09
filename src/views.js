@@ -33,7 +33,7 @@ ${extraHead || ''}
 <main>${body}</main>
 <footer>
   <div><strong>HookForge</strong> — ${L('tagline')}</div>
-  <div><a href="/pricing">${L('footer_product')}</a> · <a href="/#faq">${L('footer_help')}</a></div>
+  <div><a href="/pricing">${L('footer_product')}</a> · <a href="/#faq">${L('footer_help')}</a> · <a href="/privacy">${L('footer_privacy')}</a> · <a href="/terms">${L('footer_terms')}</a></div>
   <div class="muted">${L('footer_rights')}</div>
 </footer>
 </body>

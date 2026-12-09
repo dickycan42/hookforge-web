@@ -73,3 +73,4 @@ td.neg{color:#b3261e}td.pos{color:var(--good)}
 @media (max-width:640px){ .herolink{flex-direction:column} .hero{padding:40px 0 28px} }
 .btn.danger{background:#b3261e;border-color:#b3261e;color:#fff}
 .stages li.current{font-weight:700}
+.legal h1{margin-bottom:8px}.legal h2{margin:26px 0 8px;font-size:20px}.legal p{color:#cfd2d8;line-height:1.65;margin:8px 0}
