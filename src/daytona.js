@@ -39,7 +39,7 @@ async function startJob(job, project) {
     envVars: {
       HF_JOB_ID: job.id,
       HF_JOB_TOKEN: token,
-      HF_CALLBACK: process.env.HF_CALLBACK_URL || 'https://www.hookforge.cv',
+      HF_CALLBACK: process.env.HF_CALLBACK_URL || 'https://hookforge-web-eight.vercel.app',
       HF_TOPN: String(topn),
       HF_LANG: project.language_pref || 'auto',
       GEMINI_API_KEY: process.env.GEMINI_API_KEY || '',
