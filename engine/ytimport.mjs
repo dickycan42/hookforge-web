@@ -7,6 +7,43 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
+
+/* curl transport: Node fetch gets ECONNRESET from sandbox egress
+ * intermittently; curl proved reliable there. */
+import { execFile } from 'child_process';
+function curlFetch(url, opts = {}) {
+  return new Promise((resolve, reject) => {
+    const args = ['-sS', '-L', '--max-time', '60', '-D', '-'];
+    if (opts.method === 'POST') args.push('-X', 'POST');
+    for (const [k, v] of Object.entries(opts.headers || {})) args.push('-H', k + ': ' + v);
+    if (opts.body) args.push('--data-binary', opts.body);
+    args.push(url);
+    execFile('curl', args, { maxBuffer: 64 * 1024 * 1024, encoding: 'buffer' }, (err, stdout) => {
+      if (err && !stdout?.length) return reject(Object.assign(new Error('curl ' + err.message), { cause: { code: 'CURL' } }));
+      let buf = Buffer.from(stdout);
+      let head = '';
+      while (true) {
+        const sep = buf.indexOf('\r\n\r\n');
+        if (sep < 0) break;
+        head = buf.subarray(0, sep).toString();
+        buf = buf.subarray(sep + 4);
+        if (!/^HTTP\/[\d.]+ \d+/.test(buf.toString('latin1', 0, 20))) break;
+      }
+      const body = buf;
+      const status = Number((head.match(/HTTP\/[\d.]+ (\d+)/) || [])[1]) || 0;
+      const setCookies = [...head.matchAll(/^set-cookie:\s*(.+)$/gim)].map(m => m[1].trim());
+      resolve({
+        status, ok: status >= 200 && status < 300,
+        headers: { getSetCookie: () => setCookies, get: () => null },
+        text: async () => body.toString(),
+        json: async () => JSON.parse(body.toString()),
+        arrayBuffer: async () => body.buffer.slice(body.byteOffset, body.byteOffset + body.length),
+      });
+    });
+  });
+}
+const fetch = curlFetch;
+
 const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15';
 
 function writeStatus(obj) {
