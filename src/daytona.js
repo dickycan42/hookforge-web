@@ -84,9 +84,11 @@ async function startJob(job, project) {
     const vid = (String(project.source_url || '').match(/(?:[?&]v=|youtu\.be\/|shorts\/|live\/|embed\/)([\w-]{11})/) || [])[1];
     if (vid) {
       const { mintPoToken } = require('./pot');
-      for (let i = 0; i < 3 && !hfPot; i++) {
-        try { hfPot = await mintPoToken(vid); }
-        catch (e) { console.warn('[daytona] POT mint try', i, e.message);
+      for (let i = 0; i < 2 && !hfPot; i++) {
+        try {
+          hfPot = await Promise.race([mintPoToken(vid),
+            new Promise((_, rej) => setTimeout(() => rej(new Error('mint timeout 35s')), 35000))]);
+        } catch (e) { console.warn('[daytona] POT mint try', i, e.message);
           await new Promise(r => setTimeout(r, 2000 * (i + 1))); }
       }
       console.log('[daytona] POT for link job:', hfPot ? 'minted len=' + hfPot.length : 'FAILED, sandbox will mint');
