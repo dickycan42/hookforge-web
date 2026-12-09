@@ -10,6 +10,7 @@
 const db = require('./db');
 const blobs = require('./blobs');
 const quota = require('./quota');
+const crypto = require('crypto');
 
 const MAX_MINUTES = parseInt(process.env.HF_IMPORT_MAX_MIN || '30', 10);
 const MAX_BYTES = 220 * 1024 * 1024;
@@ -58,9 +59,24 @@ async function viaInnertube(id, log) {
   for (const c of CLIENTS) {
     const { ua, ...client } = c;
     try {
+      const headers = { 'Content-Type': 'application/json', 'User-Agent': ua };
+      // Optional throwaway-account cookies (Vercel env YT_COOKIES, raw
+      // Cookie header). Datacenter IPs get LOGIN_REQUIRED without a
+      // signed-in session; cookies are the documented way through.
+      // Never use a main account: YouTube may restrict it.
+      if (process.env.YT_COOKIES) {
+        headers.Cookie = process.env.YT_COOKIES;
+        const sap = /(?:^|;\s*)SAPISID=([^;]+)/.exec(process.env.YT_COOKIES);
+        if (sap) {
+          const ts = Math.floor(Date.now() / 1000);
+          const hash = crypto.createHash('sha1').update(ts + ' ' + sap[1] + ' https://www.youtube.com').digest('hex');
+          headers.Authorization = 'SAPISIDHASH ' + ts + '_' + hash;
+          headers['X-Origin'] = 'https://www.youtube.com';
+        }
+      }
       const r = await fetchJson('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'User-Agent': ua },
+        headers,
         body: JSON.stringify({ context: { client: { ...client, hl: 'en', gl: 'US' } }, videoId: id,
           playbackContext: { contentPlaybackContext: { html5Preference: 'HTML5_PREF_WANTS' } } }),
       });

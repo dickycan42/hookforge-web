@@ -766,17 +766,6 @@ async function handle(req, res) {
     return redirect('/projects/' + project.id);
   }
 
-  if (req.method === 'GET' && pathname === '/api/yt-diag') {
-    const ytimport = require('./src/ytimport');
-    try {
-      const got = await ytimport.resolve('https://www.youtube.com/watch?v=' + String(url.searchParams.get('v') || ''));
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      return res.end(JSON.stringify({ ok: true, via: got.via, duration: got.duration, height: got.height, log: got.log }));
-    } catch (e) {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      return res.end(JSON.stringify({ ok: false, error: e.message, log: e.log || [] }));
-    }
-  }
   const jobMatch = /^\/api\/jobs\/([\w-]+)$/.exec(pathname);
   if (req.method === 'GET' && jobMatch) {
     let job = await db.get('SELECT * FROM jobs WHERE id = ? AND user_id = ?', [jobMatch[1], user.id]);
