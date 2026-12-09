@@ -13,13 +13,15 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 import { execFile } from 'child_process';
 function curlFetch(url, opts = {}) {
   return new Promise((resolve, reject) => {
-    const args = ['-sS', '-L', '--max-time', '60', '-D', '-'];
+    const args = ['-sS', '-L', '--max-time', '60', '--retry', '3', '--retry-all-errors', '--retry-delay', '2', '-D', '-'];
     if (opts.method === 'POST') args.push('-X', 'POST');
     for (const [k, v] of Object.entries(opts.headers || {})) args.push('-H', k + ': ' + v);
     if (opts.body) args.push('--data-binary', opts.body);
     args.push(url);
-    execFile('curl', args, { maxBuffer: 64 * 1024 * 1024, encoding: 'buffer' }, (err, stdout) => {
-      if (err && !stdout?.length) return reject(Object.assign(new Error('curl ' + err.message), { cause: { code: 'CURL' } }));
+    execFile('curl', args, { maxBuffer: 64 * 1024 * 1024, encoding: 'buffer' }, (err, stdout, stderr) => {
+      if (err && !stdout?.length) return reject(Object.assign(
+        new Error('curl ' + String(stderr || err.message).replace(/\s+/g, ' ').slice(0, 120)),
+        { cause: { code: 'CURL:' + String(stderr||'').slice(0,80) } }));
       let buf = Buffer.from(stdout);
       let head = '';
       while (true) {
@@ -123,7 +125,7 @@ function accountCookies() {
   const ok = pairs.filter(([n, v]) => n && v && !/[\s;]/.test(n));
   return ok.length ? { header: ok.map(([n, v]) => n + '=' + v).join('; '), count: ok.length } : null;
 }
-const causeOf = (e) => String(e?.cause?.code || e?.cause?.message || e?.message || e).slice(0, 80);
+const causeOf = (e) => String(e?.message || e?.cause?.code || e).slice(0, 110);
 
 async function resolve(id) {
   const log = [];
@@ -139,7 +141,17 @@ async function resolve(id) {
     page = await fetch('https://www.youtube.com/watch?v=' + id,
       { headers: { 'User-Agent': UA, 'Accept-Language': 'en-US',
         ...(att.pageCookies ? { Cookie: att.pageCookies } : {}) } });
-  } catch (e) { log.push(att.name + ' watch fetch: ' + causeOf(e)); continue; }
+  } catch (e) {
+    log.push(att.name + ' watch fetch: ' + causeOf(e));
+    if (att.name === 'pot-only') {
+      for (const host of ['https://youtubei.googleapis.com/', 'https://www.google.com/', 'https://i.ytimg.com/']) {
+        try { const pr = await fetch(host, { headers: { 'User-Agent': UA } });
+          log.push('probe ' + new URL(host).hostname + '=' + pr.status);
+        } catch (pe) { log.push('probe ' + new URL(host).hostname + ': ' + causeOf(pe)); }
+      }
+    }
+    continue;
+  }
   const html = await page.text();
   const vd = (html.match(/"visitorData":"([^"]+)"/) || [])[1];
   const sessionCookies = (page.headers.getSetCookie ? page.headers.getSetCookie() : [])
