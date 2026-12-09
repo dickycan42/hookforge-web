@@ -34,6 +34,7 @@ async function startJob(job, project) {
     name: 'hookclip-' + job.id.slice(0, 8),
     snapshot: process.env.DAYTONA_SNAPSHOT || 'daytona-medium',
     ephemeral: true,
+    domainAllowList: 'hookforge.cv,www.hookforge.cv,hookforge-web-eight.vercel.app,*.vercel.app,pypi.org,files.pythonhosted.org,huggingface.co,*.huggingface.co,cdn-lfs.huggingface.co,generativelanguage.googleapis.com',
     autoStopInterval: 30,
     labels: { app: 'hookforge', job: job.id },
     envVars: {
