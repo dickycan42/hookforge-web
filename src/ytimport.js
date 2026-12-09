@@ -43,6 +43,14 @@ const CLIENTS = [
     ua: 'com.google.android.youtube/19.09.37 (Linux; U; Android 11) gzip' },
   { clientName: 'MWEB', clientVersion: '2.20240709.00.00',
     ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1' },
+  { clientName: 'TVHTML5_SIMPLY_EMBEDDED_PLAYER', clientVersion: '2.0',
+    ua: 'Mozilla/5.0 (PlayStation 4 3.11) AppleWebKit/537.73 (KHTML, like Gecko)' },
+  { clientName: 'WEB_CREATOR', clientVersion: '1.20240709.00.00',
+    ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36' },
+  { clientName: 'WEB_EMBEDDED_PLAYER', clientVersion: '1.20240709.00.00',
+    ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36' },
+  { clientName: 'ANDROID_TESTSUITE', clientVersion: '1.9', androidSdkVersion: 30,
+    ua: 'com.google.android.youtube/1.9 (Linux; U; Android 11) gzip' },
   { clientName: 'WEB', clientVersion: '2.20240709.00.00',
     ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36' },
 ];
@@ -73,7 +81,7 @@ async function viaInnertube(id, log) {
 
 /* ---- strategy 2: public Cobalt instances ---- */
 async function viaCobalt(id, log) {
-  let hosts = ['https://api.cobalt.tools'];
+  let hosts = ['https://cobalt-api.kwiatekmiki.com', 'https://api.cobalt.tools', 'https://cobalt-api.meowing.de', 'https://api.cobalt.best'];
   try {
     const r = await fetchJson('https://instances.cobalt.best/api/instances.json', { headers: { 'User-Agent': 'HookForge/1.0' } });
     const list = Array.isArray(r.json) ? r.json : [];
