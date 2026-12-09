@@ -17,7 +17,7 @@ async function ensureDom() {
   const dom = new JSDOM('<!DOCTYPE html><html lang="en"><head><title></title></head><body></body></html>', {
     url: 'https://www.youtube.com/',
     referrer: 'https://www.youtube.com/',
-    resources: { userAgent: UA },
+    userAgent: UA,
   });
   Object.assign(globalThis, {
     window: dom.window,
