@@ -184,7 +184,7 @@ async function pollJob(job) {
     if ((status && status.state === 'failed') || dead) {
       const runner = require('./runner');
       const msg = status && status.error
-        ? 'Processing failed in the clip engine. ' + String(status.error).slice(0, 300)
+        ? 'Processing failed in the clip engine. [' + String(status.error).slice(0, 300) + ']'
         : 'Render worker stopped unexpectedly. Your quota was refunded in full.';
       await runner.failJob(job, project, msg);
       await sandbox.delete().catch(() => {});
