@@ -63,6 +63,13 @@ async function startJob(job, project) {
     const parts = [];
     for (let i = 0; i < n; i++) parts.push(await blobs.getChunk(ref, i));
     await sandbox.fs.uploadFile(Buffer.concat(parts), '/tmp/engine/input.mp4');
+    const audioRef = job.id + ':importaudio';
+    const an = await blobs.chunkCount(audioRef).catch(() => 0);
+    if (an) {
+      const aparts = [];
+      for (let i = 0; i < an; i++) aparts.push(await blobs.getChunk(audioRef, i));
+      await sandbox.fs.uploadFile(Buffer.concat(aparts), '/tmp/engine/input-audio.m4a');
+    }
     const boot = await sandbox.process.executeCommand(
       'mkdir -p /tmp/engine/work /tmp/engine/clips /tmp/engine/qa && ' +
       'setsid nohup python3 /tmp/engine/worker.py > /tmp/engine/worker.log 2>&1 < /dev/null & ' +
@@ -156,6 +163,7 @@ async function pollJob(job) {
         [new Date().toISOString(), job.id]);
       await db.run("UPDATE projects SET status='done' WHERE id=?", [project.id]);
       await blobs.deleteRef(String(project.source_path || '').replace(/^blob:/, ''));
+      await blobs.deleteRef(job.id + ':importaudio').catch(() => {});
       await sandbox.delete().catch(() => {});
       console.log('[daytona] job ' + job.id + ' done, sandbox deleted');
       return;

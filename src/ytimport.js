@@ -32,6 +32,69 @@ async function fetchJson(url, opts, timeoutMs) {
   } finally { clearTimeout(t); }
 }
 
+
+/* ---- strategy 0: PO Token + VISIONOS/ANDROID_VR (proven 10/12) ---- */
+const POT_CLIENTS = [
+  { clientName: 'VISIONOS', clientVersion: '1.02', deviceMake: 'Apple', deviceModel: 'RealityDevice17,1',
+    osName: 'visionOS', osVersion: '26.5.23O471', cn: 101,
+    ua: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15' },
+  { clientName: 'ANDROID_VR', clientVersion: '1.65.10', deviceMake: 'Oculus', deviceModel: 'Quest 3',
+    androidSdkVersion: 32, osName: 'Android', osVersion: '12L', cn: 28,
+    ua: 'com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip' },
+];
+async function viaPot(id, log) {
+  const { mintPoToken } = require('./pot');
+  const page = await fetch('https://www.youtube.com/watch?v=' + id, {
+    headers: { 'User-Agent': POT_CLIENTS[0].ua, 'Accept-Language': 'en-US' } });
+  const html = await page.text();
+  const vd = (html.match(/"visitorData":"([^"]+)"/) || [])[1];
+  const cookies = (page.headers.getSetCookie ? page.headers.getSetCookie() : [])
+    .map(c => c.split(';')[0]).join('; ');
+  if (!vd) { log.push('pot: no visitorData'); return null; }
+  const poToken = await mintPoToken(vd);
+  log.push('pot: minted len=' + poToken.length);
+  for (const c of POT_CLIENTS) {
+    const { ua, cn, ...client } = c;
+    try {
+      const r = await fetchJson('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'User-Agent': ua,
+          'X-YouTube-Client-Name': String(cn), 'X-YouTube-Client-Version': c.clientVersion,
+          'X-Goog-Visitor-Id': vd, Cookie: cookies },
+        body: JSON.stringify({
+          context: { client: { ...client, userAgent: ua, hl: 'en', gl: 'US', visitorData: vd } },
+          videoId: id,
+          serviceIntegrityDimensions: { poToken },
+          playbackContext: { contentPlaybackContext: { html5Preference: 'HTML5_PREF_WANTS' } },
+        }),
+      }, 20000);
+      const d = r.json || {};
+      const status = d.playabilityStatus && d.playabilityStatus.status;
+      const sd = d.streamingData || {};
+      const muxed = (sd.formats || []).filter(f => f.url);
+      const adaptive = (sd.adaptiveFormats || []).filter(f => f.url);
+      const vids = adaptive.filter(f => /^video\//.test(f.mimeType || '') && (f.height || 0) <= 720)
+        .sort((a, b) => (b.height || 0) - (a.height || 0));
+      const auds = adaptive.filter(f => /^audio\//.test(f.mimeType || ''))
+        .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+      log.push(`pot ${c.clientName}: ${r.status} ${status || ''} muxed=${muxed.length} adaptive=${adaptive.length}`);
+      if (status !== 'OK') continue;
+      const dur = Number((d.videoDetails || {}).lengthSeconds) || null;
+      const title = (d.videoDetails || {}).title || '';
+      const avc = vids.find(f => /avc1/.test(f.mimeType)) || vids[0];
+      const mp4a = auds.find(f => /mp4a/.test(f.mimeType)) || auds[0];
+      if (avc && mp4a) return { url: avc.url, audioUrl: mp4a.url, duration: dur, title,
+        via: 'pot/' + c.clientName, height: avc.height || null };
+      if (muxed.length) {
+        muxed.sort((a, b) => (b.height || 0) - (a.height || 0));
+        const f = muxed[0];
+        return { url: f.url, duration: dur, title, via: 'pot/' + c.clientName + '-muxed', height: f.height || null };
+      }
+    } catch (e) { log.push(`pot ${c.clientName}: ${e.message}`); }
+  }
+  return null;
+}
+
 /* ---- strategy 1: innertube player clients ---- */
 const CLIENTS = [
   { clientName: 'ANDROID_VR', clientVersion: '1.60.19', deviceMake: 'Oculus', deviceModel: 'Quest 3', osName: 'Android', osVersion: '12L',
@@ -175,7 +238,7 @@ async function resolve(url) {
   const id = videoId(url);
   if (!id) throw new Error('LINK_INVALID: that does not look like a YouTube link.');
   const log = [];
-  for (const fn of [viaInnertube, viaCobalt, viaInvidious, viaPiped]) {
+  for (const fn of [viaPot, viaInnertube, viaCobalt, viaInvidious, viaPiped]) {
     const got = await fn(id, log).catch(e => { log.push(fn.name + ': ' + e.message); return null; });
     if (got && got.url) { got.log = log; return got; }
   }
@@ -262,7 +325,7 @@ async function startOrContinue(job, project, budgetMs) {
       await db.run('UPDATE jobs SET quota_minutes=? WHERE id=?', [minutes, job.id]);
       job.quota_minutes = minutes;
     }
-    meta = { url: got.url, total: null, duration: got.duration, via: got.via };
+    meta = { url: got.url, audioUrl: got.audioUrl || null, total: null, audioTotal: null, duration: got.duration, via: got.via };
     await blobs.putChunk(metaRef, 0, Buffer.from(JSON.stringify(meta)));
     if (got.duration) await db.run('UPDATE projects SET duration_seconds=? WHERE id=?', [got.duration, project.id]);
   }
@@ -273,6 +336,16 @@ async function startOrContinue(job, project, budgetMs) {
   }
   console.log('[ytimport] download', dl.bytes, '/', dl.total, 'done=', dl.done);
   if (!dl.done) return 'importing';
+  if (meta.audioUrl) {
+    const audioMeta = { url: meta.audioUrl, total: meta.audioTotal };
+    const adl = await downloadChunked(job.id + ':importaudio', audioMeta, budgetMs || 40000);
+    if (adl.total && adl.total !== meta.audioTotal) {
+      meta.audioTotal = adl.total;
+      await blobs.putChunk(metaRef, 0, Buffer.from(JSON.stringify(meta)));
+    }
+    console.log('[ytimport] audio download', adl.bytes, '/', adl.total, 'done=', adl.done);
+    if (!adl.done) return 'importing';
+  }
   if (!meta.duration && job.quota_minutes === 0) {
     // Duration unknown from resolver: charge 1 minute minimum now; the
     // engine reports real duration later but quota stays honest-small

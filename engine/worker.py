@@ -31,6 +31,17 @@ def main():
     if not os.path.exists(inp) or os.path.getsize(inp) == 0:
         fail("input video is empty")
     print(f"input: {os.path.getsize(inp)} bytes", flush=True)
+    audio = os.path.join(HERE, "input-audio.m4a")
+    if os.path.exists(audio) and os.path.getsize(audio) > 0:
+        merged = os.path.join(HERE, "input-merged.mp4")
+        r = subprocess.run(["ffmpeg", "-y", "-i", inp, "-i", audio,
+                            "-c", "copy", "-shortest", merged],
+                           capture_output=True, text=True)
+        if r.returncode == 0 and os.path.getsize(merged) > 0:
+            os.replace(merged, inp)
+            print("merged separate audio track", flush=True)
+        else:
+            print("audio merge failed, continuing video-only", flush=True)
 
     write_status({"state": "running", "stage": "transcribe"})
     deps = []
