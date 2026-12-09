@@ -1,0 +1,132 @@
+/* YouTube link import inside the Daytona sandbox (egress to YouTube
+ * proven 10/12; Vercel IPs get LOGIN_REQUIRED even with PO token).
+ * PO Token (BotGuard via bgutils-js) + VISIONOS/ANDROID_VR Innertube.
+ * Downloads adaptive video (<=720p avc1) + audio to input.mp4 /
+ * input-audio.m4a; worker.py merges. Writes import-meta.json. */
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15';
+
+function writeStatus(obj) {
+  const tmp = path.join(HERE, 'status.json.tmp');
+  fs.writeFileSync(tmp, JSON.stringify(obj));
+  fs.renameSync(tmp, path.join(HERE, 'status.json'));
+}
+
+async function mintPoToken(contentBinding) {
+  const { JSDOM } = await import('jsdom');
+  const dom = new JSDOM('<!DOCTYPE html><html><head><title></title></head><body></body></html>',
+    { url: 'https://www.youtube.com/', referrer: 'https://www.youtube.com/', userAgent: UA });
+  Object.assign(globalThis, { window: dom.window, document: dom.window.document,
+    location: dom.window.location, origin: dom.window.origin });
+  if (!Reflect.has(globalThis, 'navigator'))
+    Object.defineProperty(globalThis, 'navigator', { value: dom.window.navigator });
+  const { BotGuardClient } = await import('bgutils-js/botguard');
+  const { WebPoMinter } = await import('bgutils-js/webpo');
+  const { buildURL, getHeaders, parseLooseJSON } = await import('bgutils-js/utils');
+  const page = await fetch('https://www.youtube.com', {
+    headers: { accept: '*/*', 'accept-language': 'en-US,en;q=0.7', 'user-agent': UA } });
+  const html = await page.text();
+  const ytcfg = html.match(/ytcfg\.set\((\{.+?\})\);/s);
+  if (ytcfg) { try { const o = { config_: JSON.parse(ytcfg[1]) }; globalThis.yt = o; globalThis.window.yt = o; } catch {} }
+  let challenge = null;
+  const att = html.match(/window\.ytAtN\(\s*({[\s\S]*?})\s*\)/);
+  if (att) { const bg = (parseLooseJSON(att[1]) || {}).R; if (bg?.bgChallenge?.program) challenge = bg.bgChallenge; }
+  if (!challenge) {
+    const r = await fetch('https://www.youtube.com/youtubei/v1/att/get?prettyPrint=false', {
+      method: 'POST', headers: { ...getHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ context: { client: { clientName: 'WEB', clientVersion: '2.20260817.01.00' } },
+        engagementType: 'ENGAGEMENT_TYPE_UNBOUND' }) });
+    challenge = (await r.json()).bgChallenge;
+  }
+  const { program, globalName } = challenge;
+  const iurl = challenge.interpreterUrl.privateDoNotAccessOrElseTrustedResourceUrlWrappedValue;
+  new Function(await (await fetch('https:' + iurl)).text())();
+  const bgClient = await BotGuardClient.create({ program, globalName, globalObject: globalThis });
+  const webPoSignalOutput = [];
+  const botguardResponse = await bgClient.snapshot({ webPoSignalOutput });
+  const it = await fetch(buildURL('GenerateIT'), { method: 'POST', headers: getHeaders(),
+    body: JSON.stringify(['O43z0dpjhgX20SCx4KAo', botguardResponse]) });
+  const [integrityToken, estimatedTtlSecs, mintRefreshThreshold, websafeFallbackToken] = await it.json();
+  const minter = await WebPoMinter.create(
+    { integrityToken, estimatedTtlSecs, mintRefreshThreshold, websafeFallbackToken }, webPoSignalOutput);
+  return minter.mintAsWebsafeString(contentBinding);
+}
+
+const CLIENTS = [
+  { clientName: 'VISIONOS', clientVersion: '1.02', deviceMake: 'Apple', deviceModel: 'RealityDevice17,1',
+    osName: 'visionOS', osVersion: '26.5.23O471', cn: 101, ua: UA },
+  { clientName: 'ANDROID_VR', clientVersion: '1.65.10', deviceMake: 'Oculus', deviceModel: 'Quest 3',
+    androidSdkVersion: 32, osName: 'Android', osVersion: '12L', cn: 28,
+    ua: 'com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip' },
+];
+
+async function resolve(id) {
+  const page = await fetch('https://www.youtube.com/watch?v=' + id,
+    { headers: { 'User-Agent': UA, 'Accept-Language': 'en-US' } });
+  const html = await page.text();
+  const vd = (html.match(/"visitorData":"([^"]+)"/) || [])[1];
+  const cookies = (page.headers.getSetCookie ? page.headers.getSetCookie() : [])
+    .map(c => c.split(';')[0]).join('; ');
+  if (!vd) throw new Error('no visitorData');
+  const poToken = await mintPoToken(vd);
+  console.log('pot minted', poToken.length);
+  for (const c of CLIENTS) {
+    const { ua, cn, ...client } = c;
+    const r = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'User-Agent': ua,
+        'X-YouTube-Client-Name': String(cn), 'X-YouTube-Client-Version': c.clientVersion,
+        'X-Goog-Visitor-Id': vd, Cookie: cookies },
+      body: JSON.stringify({
+        context: { client: { ...client, userAgent: ua, hl: 'en', gl: 'US', visitorData: vd } },
+        videoId: id, serviceIntegrityDimensions: { poToken },
+        playbackContext: { contentPlaybackContext: { html5Preference: 'HTML5_PREF_WANTS' } } }) });
+    const d = await r.json().catch(() => ({}));
+    const sd = d.streamingData || {};
+    const adaptive = (sd.adaptiveFormats || []).filter(f => f.url);
+    const muxed = (sd.formats || []).filter(f => f.url);
+    console.log(c.clientName, r.status, d.playabilityStatus?.status, 'adaptive', adaptive.length, 'muxed', muxed.length);
+    if (d.playabilityStatus?.status !== 'OK') continue;
+    const dur = Number(d.videoDetails?.lengthSeconds) || null;
+    const vids = adaptive.filter(f => /^video\//.test(f.mimeType || '') && (f.height || 0) <= 720)
+      .sort((a, b) => (b.height || 0) - (a.height || 0));
+    const auds = adaptive.filter(f => /^audio\//.test(f.mimeType || ''))
+      .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+    const avc = vids.find(f => /avc1/.test(f.mimeType)) || vids[0];
+    const mp4a = auds.find(f => /mp4a/.test(f.mimeType)) || auds[0];
+    if (avc && mp4a) return { url: avc.url, audioUrl: mp4a.url, duration: dur, via: c.clientName, height: avc.height };
+    if (muxed.length) { muxed.sort((a, b) => (b.height || 0) - (a.height || 0));
+      return { url: muxed[0].url, duration: dur, via: c.clientName + '-muxed', height: muxed[0].height }; }
+  }
+  throw new Error('YouTube refused this video (private, age-restricted, or blocked)');
+}
+
+async function download(url, dest) {
+  const r = await fetch(url, { headers: { 'User-Agent': UA } });
+  if (!r.ok) throw new Error('download HTTP ' + r.status);
+  const buf = Buffer.from(await r.arrayBuffer());
+  fs.writeFileSync(dest, buf);
+  console.log('downloaded', dest, buf.length);
+  return buf.length;
+}
+
+const url = process.env.HF_YT_URL || '';
+const m = url.match(/(?:youtube\.com\/(?:watch\?[^#]*v=|shorts\/|live\/|embed\/)|youtu\.be\/)([\w-]{11})/);
+if (!m) { writeStatus({ state: 'failed', error: 'LINK_INVALID' }); process.exit(1); }
+try {
+  writeStatus({ state: 'running', stage: 'import' });
+  const got = await resolve(m[1]);
+  if (got.duration && got.duration > 30 * 60) throw new Error('LINK_TOO_LONG over 30 minutes');
+  await download(got.url, path.join(HERE, 'input.mp4'));
+  if (got.audioUrl) await download(got.audioUrl, path.join(HERE, 'input-audio.m4a'));
+  fs.writeFileSync(path.join(HERE, 'import-meta.json'),
+    JSON.stringify({ duration: got.duration, via: got.via, height: got.height }));
+  console.log('import done via', got.via, 'duration', got.duration);
+} catch (e) {
+  writeStatus({ state: 'failed', error: 'LINK_IMPORT_FAILED ' + String(e.message || e).slice(0, 200) });
+  console.error('import failed', e);
+  process.exit(1);
+}

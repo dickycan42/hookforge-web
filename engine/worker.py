@@ -26,8 +26,20 @@ def fail(msg):
 
 
 def main():
-    write_status({"state": "running", "stage": "ingest"})
     inp = os.path.join(HERE, "input.mp4")
+    if os.environ.get("HF_YT_URL") and not os.path.exists(inp):
+        write_status({"state": "running", "stage": "import"})
+        if not os.path.isdir(os.path.join(HERE, "node_modules", "bgutils-js")):
+            r = subprocess.run(["npm", "install", "--silent", "--prefix", HERE,
+                                "bgutils-js@^4.0.3", "jsdom@26.1.0"],
+                               capture_output=True, text=True)
+            print("npm install rc", r.returncode, flush=True)
+        r = subprocess.run(["node", os.path.join(HERE, "ytimport.mjs")],
+                           capture_output=True, text=True)
+        print(r.stdout[-2000:], r.stderr[-500:], flush=True)
+        if r.returncode != 0:
+            fail("LINK_IMPORT_FAILED " + (r.stdout + r.stderr)[-250:])
+    write_status({"state": "running", "stage": "ingest"})
     if not os.path.exists(inp) or os.path.getsize(inp) == 0:
         fail("input video is empty")
     print(f"input: {os.path.getsize(inp)} bytes", flush=True)

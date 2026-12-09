@@ -42,6 +42,7 @@ async function startJob(job, project) {
     envVars: {
       HF_TOPN: String(topn),
       HF_LANG: project.language_pref || 'auto',
+      HF_YT_URL: project.source_type === 'link' ? String(project.source_url || '') : '',
       GEMINI_API_KEY: process.env.GEMINI_API_KEY || '',
     },
   });
@@ -52,11 +53,13 @@ async function startJob(job, project) {
 
   try {
     await sandbox.fs.createFolder('/tmp/engine', '755').catch(() => {});
-    for (const name of ['hookclip.py', 'worker.py']) {
+    for (const name of ['hookclip.py', 'worker.py', 'ytimport.mjs']) {
       const data = fs.readFileSync(path.join(ENGINE_DIR, name));
       await sandbox.fs.uploadFile(data, '/tmp/engine/' + name);
     }
     // Input video: assemble Neon chunks and upload via Daytona API.
+    // Link projects import inside the sandbox instead (HF_YT_URL).
+    if (project.source_type !== 'link') {
     const ref = String(project.source_path || '').replace(/^blob:/, '');
     const n = await blobs.chunkCount(ref);
     if (!n) throw new Error('input chunks missing');
@@ -69,6 +72,7 @@ async function startJob(job, project) {
       const aparts = [];
       for (let i = 0; i < an; i++) aparts.push(await blobs.getChunk(audioRef, i));
       await sandbox.fs.uploadFile(Buffer.concat(aparts), '/tmp/engine/input-audio.m4a');
+    }
     }
     const boot = await sandbox.process.executeCommand(
       'mkdir -p /tmp/engine/work /tmp/engine/clips /tmp/engine/qa && ' +
@@ -103,18 +107,6 @@ async function pollJob(job) {
     await deleteSandboxForJob(job.id);
     return;
   }
-  if (job.stage === 'import') {
-    const project2 = await db.get('SELECT * FROM projects WHERE id = ?', [job.project_id]);
-    try {
-      const ytimport = require('./ytimport');
-      await ytimport.startOrContinue(job, project2, 40000);
-    } catch (e) {
-      console.error('[daytona] link import continue failed', e.message);
-      const runner = require('./runner');
-      await runner.failJob(job, project2, String(e.message || e).slice(0, 400));
-    }
-    return;
-  }
   if (!process.env.DAYTONA_API_KEY) return;
   const row = await db.get('SELECT sandbox_id FROM job_worker WHERE job_id = ?', [job.id]);
   if (!row || !row.sandbox_id) return;
@@ -129,6 +121,26 @@ async function pollJob(job) {
     const statusPart = out.split('---LOG---')[0].trim();
     let status = null;
     try { status = JSON.parse(statusPart); } catch {}
+    if (project.source_type === 'link' && !job.quota_minutes) {
+      try {
+        const metaBuf = await sandbox.fs.downloadFile('/tmp/engine/import-meta.json');
+        const meta = JSON.parse(metaBuf.toString());
+        if (meta.duration) {
+          const minutes = Math.max(1, Math.ceil(meta.duration / 60));
+          const quota = require('./quota');
+          const charged = await quota.charge(job.user_id, job.id, minutes);
+          if (!charged) {
+            const runner = require('./runner');
+            await runner.failJob(job, project, 'Not enough quota for this video (' + minutes + ' minutes needed).');
+            await sandbox.delete().catch(() => {});
+            return;
+          }
+          await db.run('UPDATE jobs SET quota_minutes=? WHERE id=?', [minutes, job.id]);
+          await db.run('UPDATE projects SET duration_seconds=? WHERE id=?', [meta.duration, project.id]);
+          job.quota_minutes = minutes;
+        }
+      } catch {}
+    }
     if (status && status.state === 'running' && status.stage) {
       await db.run('UPDATE jobs SET stage=? WHERE id=?', [status.stage, job.id]);
       return;
@@ -204,13 +216,3 @@ async function verifyToken(jobId, token) {
 
 module.exports = { startJob, pollJob, deleteSandboxForJob, verifyToken };
 
-/* TEMP debug: egress host test from a fresh sandbox. */
-async function debugEgress() {
-  const sandbox = await client().create({ snapshot: process.env.DAYTONA_SNAPSHOT || 'daytona-medium', ephemeral: true, autoStopInterval: 5 });
-  try {
-    const cmd = 'node --version; python3 --version; pip3 --version; ffmpeg -version | head -1; ls /usr/local/lib/node_modules 2>/dev/null; npm --version';
-    const r = await sandbox.process.executeCommand(cmd, undefined, undefined, 60);
-    return String((r && (r.result || r.artifacts?.stdout)) || '');
-  } finally { await sandbox.delete().catch(() => {}); }
-}
-module.exports.debugEgress = debugEgress;
