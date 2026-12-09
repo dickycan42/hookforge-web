@@ -10,5 +10,8 @@
       "includeFiles": "{public/**,demo/**,src/**,engine/**}",
       "maxDuration": 60
     }
-  }
+  },
+  "regions": [
+    "sin1"
+  ]
 }
