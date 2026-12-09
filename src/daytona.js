@@ -55,10 +55,16 @@ async function startJob(job, project) {
     const data = fs.readFileSync(path.join(ENGINE_DIR, name));
     await sandbox.fs.uploadFile(data, '/tmp/engine/' + name);
   }
-  await sandbox.process.executeCommand(
+  const boot = await sandbox.process.executeCommand(
     'mkdir -p /tmp/engine/work /tmp/engine/clips /tmp/engine/qa && ' +
-    'nohup python3 /tmp/engine/worker.py > /tmp/engine/worker.log 2>&1 & echo started',
+    'setsid nohup python3 /tmp/engine/worker.py > /tmp/engine/worker.log 2>&1 < /dev/null & ' +
+    'sleep 5; echo ---LOG---; cat /tmp/engine/worker.log; echo ---PS---; pgrep -af worker.py || echo NOT_RUNNING',
     undefined, undefined, 60);
+  const bootOut = String((boot && (boot.result || boot.artifacts?.stdout)) || '');
+  console.log('[daytona] boot:', bootOut.slice(0, 500));
+  if (bootOut.includes('NOT_RUNNING') || bootOut.includes('FAILED:')) {
+    throw new Error('worker boot failed: ' + bootOut.replace(/\s+/g, ' ').slice(0, 250));
+  }
   console.log('[daytona] sandbox ' + sandbox.id + ' started for job ' + job.id);
   return sandbox.id;
 }
