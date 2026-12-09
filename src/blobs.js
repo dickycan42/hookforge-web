@@ -39,4 +39,9 @@ async function deleteRef(ref) {
   await db.run('DELETE FROM blob_chunks WHERE ref_id = ?', [ref]);
 }
 
-module.exports = { CHUNK, putChunk, getChunk, chunkCount, totalSize, deleteRef };
+async function getAll(ref) {
+  const rows = await db.all('SELECT data FROM blob_chunks WHERE ref_id = ? ORDER BY idx', [ref]);
+  return rows.map((r) => Buffer.from(r.data, 'base64'));
+}
+
+module.exports = { CHUNK, putChunk, getChunk, getAll, chunkCount, totalSize, deleteRef };
