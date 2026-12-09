@@ -21,6 +21,56 @@ function videoId(url) {
   return m ? m[1] : null;
 }
 
+/* YT_COOKIES may be a raw Cookie header OR a Netscape cookies.txt export
+ * (what the "Get cookies.txt" browser extension copies: tab-separated
+ * domain/flag/path/secure/expiry/name/value lines). A Netscape blob sent
+ * raw as a header is invalid (tabs/newlines) and fetch throws, so parse
+ * it into a proper Cookie header. Values are never logged. */
+let cookieCache;
+function accountCookies() {
+  if (cookieCache !== undefined) return cookieCache;
+  const raw = process.env.YT_COOKIES || '';
+  if (!raw.trim()) return (cookieCache = null);
+  let pairs = [];
+  let format = 'raw';
+  if (/\t/.test(raw) || /\n/.test(raw.trim())) {
+    format = 'netscape';
+    for (let line of raw.split(/\r?\n/)) {
+      line = line.trim();
+      if (!line) continue;
+      if (line.startsWith('#HttpOnly_')) line = line.slice(10);
+      else if (line.startsWith('#')) continue;
+      const f = line.split('\t');
+      if (f.length >= 7 && f[5]) pairs.push([f[5].trim(), f.slice(6).join('\t').trim()]);
+    }
+  } else {
+    for (const part of raw.split(';')) {
+      const i = part.indexOf('=');
+      if (i > 0) pairs.push([part.slice(0, i).trim(), part.slice(i + 1).trim()]);
+    }
+  }
+  pairs = pairs.filter(([n, v]) => n && v && !/[\s;]/.test(n));
+  if (!pairs.length) return (cookieCache = { header: null, format, count: 0, sapisid: null });
+  const sap = pairs.find(([n]) => n === 'SAPISID');
+  cookieCache = {
+    header: pairs.map(([n, v]) => n + '=' + v).join('; '),
+    format, count: pairs.length, sapisid: sap ? sap[1] : null,
+  };
+  return cookieCache;
+}
+function cookieAuthHeaders() {
+  const c = accountCookies();
+  if (!c || !c.header) return {};
+  const h = { Cookie: c.header };
+  if (c.sapisid) {
+    const ts = Math.floor(Date.now() / 1000);
+    const hash = crypto.createHash('sha1').update(ts + ' ' + c.sapisid + ' https://www.youtube.com').digest('hex');
+    h.Authorization = 'SAPISIDHASH ' + ts + '_' + hash;
+    h['X-Origin'] = 'https://www.youtube.com';
+  }
+  return h;
+}
+
 async function fetchJson(url, opts, timeoutMs) {
   const ctl = new AbortController();
   const t = setTimeout(() => ctl.abort(), timeoutMs || 12000);
@@ -44,12 +94,15 @@ const POT_CLIENTS = [
 ];
 async function viaPot(id, log) {
   const { mintPoToken } = require('./pot');
+  const acct = accountCookies();
   const page = await fetch('https://www.youtube.com/watch?v=' + id, {
-    headers: { 'User-Agent': POT_CLIENTS[0].ua, 'Accept-Language': 'en-US' } });
+    headers: { 'User-Agent': POT_CLIENTS[0].ua, 'Accept-Language': 'en-US',
+      ...(acct && acct.header ? { Cookie: acct.header } : {}) } });
   const html = await page.text();
   const vd = (html.match(/"visitorData":"([^"]+)"/) || [])[1];
-  const cookies = (page.headers.getSetCookie ? page.headers.getSetCookie() : [])
+  const sessionCookies = (page.headers.getSetCookie ? page.headers.getSetCookie() : [])
     .map(c => c.split(';')[0]).join('; ');
+  const cookies = (acct && acct.header) ? acct.header : sessionCookies;
   if (!vd) { log.push('pot: no visitorData'); return null; }
   const poToken = await mintPoToken(vd);
   log.push('pot: minted len=' + poToken.length);
@@ -60,7 +113,7 @@ async function viaPot(id, log) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'User-Agent': ua,
           'X-YouTube-Client-Name': String(cn), 'X-YouTube-Client-Version': c.clientVersion,
-          'X-Goog-Visitor-Id': vd, Cookie: cookies },
+          'X-Goog-Visitor-Id': vd, Cookie: cookies, ...cookieAuthHeaders() },
         body: JSON.stringify({
           context: { client: { ...client, userAgent: ua, hl: 'en', gl: 'US', visitorData: vd } },
           videoId: id,
@@ -122,21 +175,11 @@ async function viaInnertube(id, log) {
   for (const c of CLIENTS) {
     const { ua, ...client } = c;
     try {
-      const headers = { 'Content-Type': 'application/json', 'User-Agent': ua };
       // Optional throwaway-account cookies (Vercel env YT_COOKIES, raw
-      // Cookie header). Datacenter IPs get LOGIN_REQUIRED without a
-      // signed-in session; cookies are the documented way through.
-      // Never use a main account: YouTube may restrict it.
-      if (process.env.YT_COOKIES) {
-        headers.Cookie = process.env.YT_COOKIES;
-        const sap = /(?:^|;\s*)SAPISID=([^;]+)/.exec(process.env.YT_COOKIES);
-        if (sap) {
-          const ts = Math.floor(Date.now() / 1000);
-          const hash = crypto.createHash('sha1').update(ts + ' ' + sap[1] + ' https://www.youtube.com').digest('hex');
-          headers.Authorization = 'SAPISIDHASH ' + ts + '_' + hash;
-          headers['X-Origin'] = 'https://www.youtube.com';
-        }
-      }
+      // Cookie header or Netscape export). Datacenter IPs get
+      // LOGIN_REQUIRED without a signed-in session; cookies are the
+      // documented way through. Never use a main account.
+      const headers = { 'Content-Type': 'application/json', 'User-Agent': ua, ...cookieAuthHeaders() };
       const r = await fetchJson('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
         method: 'POST',
         headers,
@@ -238,6 +281,8 @@ async function resolve(url) {
   const id = videoId(url);
   if (!id) throw new Error('LINK_INVALID: that does not look like a YouTube link.');
   const log = [];
+  const acct = accountCookies();
+  log.push(acct ? `cookies:${acct.format}x${acct.count}${acct.sapisid ? '+sap' : ''}` : 'cookies:none');
   for (const fn of [viaPot, viaInnertube, viaCobalt, viaInvidious, viaPiped]) {
     const got = await fn(id, log).catch(e => { log.push(fn.name + ': ' + e.message); return null; });
     if (got && got.url) { got.log = log; return got; }
@@ -259,7 +304,11 @@ async function downloadChunked(ref, meta, budgetMs) {
   const timer = setTimeout(() => ctl.abort(), Math.max(5000, budgetMs + 5000));
   let resp;
   try {
-    resp = await fetch(meta.url, { headers: { Range: `bytes=${offset}-`, 'User-Agent': 'Mozilla/5.0' },
+    const acct = accountCookies();
+    resp = await fetch(meta.url, { headers: { Range: `bytes=${offset}-`,
+        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15',
+        Referer: 'https://www.youtube.com/',
+        ...(acct && acct.header ? { Cookie: acct.header } : {}) },
       signal: ctl.signal, redirect: 'follow' });
   } catch (e) { clearTimeout(timer); throw new Error('LINK_IMPORT_FAILED: download could not start (' + e.message + ').'); }
   if (!resp.ok && resp.status !== 206) { clearTimeout(timer); throw new Error('LINK_IMPORT_FAILED: download refused with HTTP ' + resp.status + '.'); }
