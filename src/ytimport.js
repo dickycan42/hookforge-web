@@ -94,65 +94,74 @@ const POT_CLIENTS = [
 ];
 async function viaPot(id, log) {
   const { mintPoToken } = require('./pot');
-  const page = await fetch('https://www.youtube.com/watch?v=' + id, {
-    headers: { 'User-Agent': POT_CLIENTS[0].ua, 'Accept-Language': 'en-US' } });
-  const html = await page.text();
-  const vd = (html.match(/"visitorData":"([^"]+)"/) || [])[1];
-  const sessionCookies = (page.headers.getSetCookie ? page.headers.getSetCookie() : [])
-    .map(c => c.split(';')[0]).join('; ');
-  if (!vd) { log.push('pot: no visitorData'); return null; }
-  const poToken = await mintPoToken(vd);
-  log.push('pot: minted len=' + poToken.length);
   const acct = accountCookies();
-  // Cookie modes: session-only, then account cookies (cookie header
-  // only — SAPISIDHASH Authorization 400s on VISIONOS/ANDROID_VR).
-  const modes = [{ name: 'sess', cookie: sessionCookies, auth: {} }];
-  if (acct && acct.header) modes.push({ name: 'acct', cookie: acct.header, auth: {} });
-  const clients = [...POT_CLIENTS,
-    { clientName: 'WEB', clientVersion: '2.20260817.01.00', cn: 1,
-      ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36' }];
-  for (const c of clients) {
-   for (const mode of modes) {
-    if (c.clientName === 'WEB' && mode.name === 'sess') continue;
-    const { ua, cn, ...client } = c;
-    try {
-      const r = await fetchJson('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'User-Agent': ua,
+  // Attempt matrix: POT alone works from some IPs; flagged IPs need the
+  // throwaway-account session too. Cookie+SAPISIDHASH 400s on VISIONOS,
+  // so auth headers only go to WEB-family clients.
+  const attempts = [
+    { name: 'pot-only', pageCookies: null, playerCookies: 'session', auth: false, clients: POT_CLIENTS },
+    ...(acct && acct.header ? [
+      { name: 'pot+acct', pageCookies: acct.header, playerCookies: acct.header, auth: false, clients: POT_CLIENTS },
+      { name: 'pot+acct+auth-web', pageCookies: acct.header, playerCookies: acct.header, auth: true,
+        clients: [{ clientName: 'WEB', clientVersion: '2.20251209.01.00', cn: 1,
+          ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36' },
+          { clientName: 'MWEB', clientVersion: '2.20251209.01.00', cn: 2,
+          ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1' }] },
+    ] : []),
+  ];
+  for (const att of attempts) {
+    const page = await fetch('https://www.youtube.com/watch?v=' + id, {
+      headers: { 'User-Agent': POT_CLIENTS[0].ua, 'Accept-Language': 'en-US',
+        ...(att.pageCookies ? { Cookie: att.pageCookies } : {}) } });
+    const html = await page.text();
+    const vd = (html.match(/"visitorData":"([^"]+)"/) || [])[1];
+    const sessionCookies = (page.headers.getSetCookie ? page.headers.getSetCookie() : [])
+      .map(c => c.split(';')[0]).join('; ');
+    if (!vd) { log.push(att.name + ': no visitorData'); continue; }
+    let poToken;
+    try { poToken = await mintPoToken(vd); } catch (e) { log.push(att.name + ' mint: ' + e.message); continue; }
+    log.push(att.name + ': minted len=' + poToken.length);
+    for (const c of att.clients) {
+      const { ua, cn, ...client } = c;
+      try {
+        const headers = { 'Content-Type': 'application/json', 'User-Agent': ua,
           'X-YouTube-Client-Name': String(cn), 'X-YouTube-Client-Version': c.clientVersion,
-          'X-Goog-Visitor-Id': vd, Cookie: mode.cookie,
-          ...(c.clientName === 'WEB' ? cookieAuthHeaders() : {}) },
-        body: JSON.stringify({
-          context: { client: { ...client, userAgent: ua, hl: 'en', gl: 'US', visitorData: vd } },
-          videoId: id,
-          serviceIntegrityDimensions: { poToken },
-          playbackContext: { contentPlaybackContext: { html5Preference: 'HTML5_PREF_WANTS' } },
-        }),
-      }, 20000);
-      const d = r.json || {};
-      const status = d.playabilityStatus && d.playabilityStatus.status;
-      const sd = d.streamingData || {};
-      const muxed = (sd.formats || []).filter(f => f.url);
-      const adaptive = (sd.adaptiveFormats || []).filter(f => f.url);
-      const vids = adaptive.filter(f => /^video\//.test(f.mimeType || '') && (f.height || 0) <= 720)
-        .sort((a, b) => (b.height || 0) - (a.height || 0));
-      const auds = adaptive.filter(f => /^audio\//.test(f.mimeType || ''))
-        .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
-      log.push(`pot ${c.clientName}/${mode.name}: ${r.status} ${status || ''} muxed=${muxed.length} adaptive=${adaptive.length}`);
-      if (status !== 'OK') continue;
-      const dur = Number((d.videoDetails || {}).lengthSeconds) || null;
-      const title = (d.videoDetails || {}).title || '';
-      const avc = vids.find(f => /avc1/.test(f.mimeType)) || vids[0];
-      const mp4a = auds.find(f => /mp4a/.test(f.mimeType)) || auds[0];
-      if (avc && mp4a) return { url: avc.url, audioUrl: mp4a.url, duration: dur, title,
-        via: 'pot/' + c.clientName, height: avc.height || null };
-      if (muxed.length) {
-        muxed.sort((a, b) => (b.height || 0) - (a.height || 0));
-        const f = muxed[0];
-        return { url: f.url, duration: dur, title, via: 'pot/' + c.clientName + '-muxed', height: f.height || null };
-      }
-    } catch (e) { log.push(`pot ${c.clientName}/${mode.name}: ${e.message}`); }
-   }
+          'X-Goog-Visitor-Id': vd,
+          Cookie: att.playerCookies === 'session' ? sessionCookies : att.playerCookies };
+        if (att.auth) Object.assign(headers, cookieAuthHeaders());
+        const r = await fetchJson('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+          method: 'POST', headers,
+          body: JSON.stringify({
+            context: { client: { ...client, userAgent: ua, hl: 'en', gl: 'US', visitorData: vd } },
+            videoId: id,
+            serviceIntegrityDimensions: { poToken },
+            playbackContext: { contentPlaybackContext: { html5Preference: 'HTML5_PREF_WANTS' } },
+          }),
+        }, 20000);
+        const d = r.json || {};
+        const status = d.playabilityStatus && d.playabilityStatus.status;
+        const sd = d.streamingData || {};
+        const muxed = (sd.formats || []).filter(f => f.url);
+        const adaptive = (sd.adaptiveFormats || []).filter(f => f.url);
+        log.push(`${att.name} ${c.clientName}: ${r.status} ${status || ''} muxed=${muxed.length} adaptive=${adaptive.length}`);
+        if (status !== 'OK') continue;
+        const dur = Number((d.videoDetails || {}).lengthSeconds) || null;
+        const title = (d.videoDetails || {}).title || '';
+        const vids = adaptive.filter(f => /^video\//.test(f.mimeType || '') && (f.height || 0) <= 720)
+          .sort((a, b) => (b.height || 0) - (a.height || 0));
+        const auds = adaptive.filter(f => /^audio\//.test(f.mimeType || ''))
+          .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+        const avc = vids.find(f => /avc1/.test(f.mimeType)) || vids[0];
+        const mp4a = auds.find(f => /mp4a/.test(f.mimeType)) || auds[0];
+        if (avc && mp4a) return { url: avc.url, audioUrl: mp4a.url, duration: dur, title,
+          via: att.name + '/' + c.clientName, height: avc.height || null };
+        if (muxed.length) {
+          muxed.sort((a, b) => (b.height || 0) - (a.height || 0));
+          const f = muxed[0];
+          return { url: f.url, duration: dur, title, via: att.name + '/' + c.clientName + '-muxed', height: f.height || null };
+        }
+      } catch (e) { log.push(`${att.name} ${c.clientName}: ${e.message}`); }
+    }
   }
   return null;
 }
