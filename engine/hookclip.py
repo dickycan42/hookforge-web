@@ -28,10 +28,13 @@ TIMINGS = {}
 # SSIM 0.9924 / PSNR 46.0 dB against the veryfast encode and frames
 # visually indistinguishable (the 360p source is the quality ceiling).
 # ultrafast (23.1s) was rejected: 2.05x the file size at PSNR 44.7 dB.
+# 10/12 user-comfort: veryfast crf23 maxrate1800k measured 34.6MB->7.6MB
+# per 31.7s clip, SSIM 0.967 vs crf20 master (superfast same cap: 8.0MB,
+# SSIM 0.963). Cap guarantees <=~8MB/30s so downloads stay light on mobile.
 # Parallel per-clip encodes were also measured and are SLOWER on this
 # throttled shared-CPU VM (2x ultrafast in parallel: 59.4s wall vs a
 # 46.2s sequential sum) -- renders stay sequential.
-ENCODE_PRESET = "superfast"
+ENCODE_PRESET = "veryfast"
 
 def log(msg):
     print(f"[hookclip] {msg}", flush=True)
@@ -1233,8 +1236,9 @@ def render_clip(src, cand, words, crop_x, out_path, crop_expr=None,
     r = run(["ffmpeg", "-y", "-v", "error", "-i", src,
              "-filter_complex", ";".join(fc),
              "-map", "[vv]", "-map", "[aa]",
-             "-c:v", "libx264", "-preset", ENCODE_PRESET, "-crf", "20",
-             "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", out_path])
+             "-c:v", "libx264", "-preset", ENCODE_PRESET, "-crf", "23",
+             "-maxrate", "1800k", "-bufsize", "3600k",
+             "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", out_path])
     if r.returncode != 0:
         raise RuntimeError("render failed: " + r.stderr[-800:])
     return ranges, cap_info
