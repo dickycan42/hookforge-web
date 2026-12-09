@@ -64,6 +64,7 @@ async function startJob(job, project) {
     name: 'hookclip-' + job.id.slice(0, 8),
     snapshot: process.env.DAYTONA_SNAPSHOT || 'daytona-medium',
     ephemeral: true,
+    resources: { cpu: 2, memory: 4, disk: 8 },
     autoStopInterval: 30,
     labels: { app: 'hookforge', job: job.id },
     envVars: {
