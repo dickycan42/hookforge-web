@@ -30,7 +30,7 @@ function client() {
  * 20-minute job timeout before creating a new one. */
 async function cleanupOrphans() {
   try {
-    const cutoff = Date.now() - 15 * 60 * 1000;
+    const cutoff = Date.now() - 6 * 60 * 1000;
     for await (const sb of client().list({ labels: { app: 'hookforge' } })) {
       const created = sb.createdAt ? new Date(sb.createdAt).getTime() : 0;
       if (created && created < cutoff) {
