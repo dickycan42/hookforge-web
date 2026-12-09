@@ -85,7 +85,10 @@ async function startJob(job, project) {
     const bootOut = String((boot && (boot.result || boot.artifacts?.stdout)) || '');
     console.log('[daytona] boot:', bootOut.slice(0, 500));
     if (bootOut.includes('FAILED:')) {
-      throw new Error('worker boot failed: ' + bootOut.replace(/\s+/g, ' ').slice(0, 250));
+      // Fast import failures land here too; keep the diagnostic bracket
+      // intact so the project page can show the precise cause.
+      const diag = bootOut.slice(bootOut.indexOf('FAILED:') + 7).replace(/\s+/g, ' ').trim();
+      throw new Error('worker failed [' + diag.slice(0, 280) + ']');
     }
   } catch (e) {
     await sandbox.delete().catch(() => {});
