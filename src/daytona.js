@@ -1,18 +1,22 @@
 'use strict';
 /*
  * Daytona on-demand render worker.
- * One ephemeral sandbox per job (snapshot daytona-medium: 2 vCPU/4GiB,
- * ffmpeg preinstalled — verified live 9/12). The sandbox pulls the
- * input video in chunks from /api/worker/*, runs engine/hookclip.py,
- * pushes clips back in chunks and calls /api/worker/done|fail.
- * The web app deletes the sandbox on callback; ephemeral +
+ * One ephemeral sandbox per job (snapshot daytona-medium, ffmpeg
+ * preinstalled — verified live 9/12). Daytona Tier 1 egress is
+ * allowlist-only and cannot be overridden (callback to hookforge.cv /
+ * vercel.app is connection-reset; proven live 9/12), so the sandbox
+ * never calls the web app. Instead the web app drives everything
+ * through the Daytona API: upload input + engine, start worker.py,
+ * poll status.json (from the project page's /api/jobs poll), download
+ * clips, store them as Neon chunks, delete the sandbox. Ephemeral +
  * autoStopInterval is the safety net so credit never burns idle.
- * Secrets (DAYTONA_API_KEY, GEMINI_API_KEY) live only in Vercel env.
+ * Secrets live only in Vercel env.
  */
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const db = require('./db');
+const blobs = require('./blobs');
 
 const ENGINE_DIR = path.join(__dirname, '..', 'engine');
 
@@ -29,18 +33,13 @@ async function startJob(job, project) {
     [job.id, tokenHash, null, new Date().toISOString()]);
 
   const topn = project.clip_mode === 'few' ? 3 : project.clip_mode === 'many' ? 8 : 5;
-  const daytona = client();
-  const sandbox = await daytona.create({
+  const sandbox = await client().create({
     name: 'hookclip-' + job.id.slice(0, 8),
     snapshot: process.env.DAYTONA_SNAPSHOT || 'daytona-medium',
     ephemeral: true,
-    domainAllowList: 'hookforge.cv,www.hookforge.cv,hookforge-web-eight.vercel.app,*.vercel.app,pypi.org,files.pythonhosted.org,huggingface.co,*.huggingface.co,cdn-lfs.huggingface.co,generativelanguage.googleapis.com',
     autoStopInterval: 30,
     labels: { app: 'hookforge', job: job.id },
     envVars: {
-      HF_JOB_ID: job.id,
-      HF_JOB_TOKEN: token,
-      HF_CALLBACK: process.env.HF_CALLBACK_URL || 'https://hookforge-web-eight.vercel.app',
       HF_TOPN: String(topn),
       HF_LANG: project.language_pref || 'auto',
       GEMINI_API_KEY: process.env.GEMINI_API_KEY || '',
@@ -52,27 +51,101 @@ async function startJob(job, project) {
   await db.run("UPDATE projects SET status='processing' WHERE id=?", [project.id]);
 
   try {
-  await sandbox.fs.createFolder('/tmp/engine', '755').catch(() => {});
-  for (const name of ['hookclip.py', 'worker.py']) {
-    const data = fs.readFileSync(path.join(ENGINE_DIR, name));
-    await sandbox.fs.uploadFile(data, '/tmp/engine/' + name);
-  }
-  const boot = await sandbox.process.executeCommand(
-    'mkdir -p /tmp/engine/work /tmp/engine/clips /tmp/engine/qa && ' +
-    'setsid nohup python3 /tmp/engine/worker.py > /tmp/engine/worker.log 2>&1 < /dev/null & ' +
-    'sleep 5; echo ---LOG---; cat /tmp/engine/worker.log; echo ---PS---; pgrep -af worker.py || echo NOT_RUNNING',
-    undefined, undefined, 60);
-  const bootOut = String((boot && (boot.result || boot.artifacts?.stdout)) || '');
-  console.log('[daytona] boot:', bootOut.slice(0, 500));
-  if (bootOut.includes('NOT_RUNNING') || bootOut.includes('FAILED:')) {
-    throw new Error('worker boot failed: ' + bootOut.replace(/\s+/g, ' ').slice(0, 250));
-  }
+    await sandbox.fs.createFolder('/tmp/engine', '755').catch(() => {});
+    for (const name of ['hookclip.py', 'worker.py']) {
+      const data = fs.readFileSync(path.join(ENGINE_DIR, name));
+      await sandbox.fs.uploadFile(data, '/tmp/engine/' + name);
+    }
+    // Input video: assemble Neon chunks and upload via Daytona API.
+    const ref = String(project.source_path || '').replace(/^blob:/, '');
+    const n = await blobs.chunkCount(ref);
+    if (!n) throw new Error('input chunks missing');
+    const parts = [];
+    for (let i = 0; i < n; i++) parts.push(await blobs.getChunk(ref, i));
+    await sandbox.fs.uploadFile(Buffer.concat(parts), '/tmp/engine/input.mp4');
+    const boot = await sandbox.process.executeCommand(
+      'mkdir -p /tmp/engine/work /tmp/engine/clips /tmp/engine/qa && ' +
+      'setsid nohup python3 /tmp/engine/worker.py > /tmp/engine/worker.log 2>&1 < /dev/null & ' +
+      'sleep 5; echo ---LOG---; cat /tmp/engine/worker.log; echo ---STATUS---; cat /tmp/engine/status.json 2>/dev/null || echo NO_STATUS',
+      undefined, undefined, 60);
+    const bootOut = String((boot && (boot.result || boot.artifacts?.stdout)) || '');
+    console.log('[daytona] boot:', bootOut.slice(0, 500));
+    if (bootOut.includes('FAILED:')) {
+      throw new Error('worker boot failed: ' + bootOut.replace(/\s+/g, ' ').slice(0, 250));
+    }
   } catch (e) {
     await sandbox.delete().catch(() => {});
     throw e;
   }
   console.log('[daytona] sandbox ' + sandbox.id + ' started for job ' + job.id);
   return sandbox.id;
+}
+
+/* Called from the /api/jobs poll while a job is running. Advances the
+ * job: sync stage, finalize clips when the worker is done, fail +
+ * refund when it died. Safe to call repeatedly; finalization is
+ * claimed by flipping status running -> finalizing. */
+async function pollJob(job) {
+  if (!job || job.status !== 'running' || !process.env.DAYTONA_API_KEY) return;
+  const row = await db.get('SELECT sandbox_id FROM job_worker WHERE job_id = ?', [job.id]);
+  if (!row || !row.sandbox_id) return;
+  const project = await db.get('SELECT * FROM projects WHERE id = ?', [job.project_id]);
+  let sandbox;
+  try {
+    sandbox = await client().get(row.sandbox_id);
+    const r = await sandbox.process.executeCommand(
+      'cat /tmp/engine/status.json 2>/dev/null || echo NO_STATUS; echo ---LOG---; tail -5 /tmp/engine/worker.log 2>/dev/null; echo ---PS---; pgrep -f "[w]orker.py" || echo NOT_RUNNING',
+      undefined, undefined, 30);
+    const out = String((r && (r.result || r.artifacts?.stdout)) || '');
+    const statusPart = out.split('---LOG---')[0].trim();
+    let status = null;
+    try { status = JSON.parse(statusPart); } catch {}
+    if (status && status.state === 'running' && status.stage) {
+      await db.run('UPDATE jobs SET stage=? WHERE id=?', [status.stage, job.id]);
+      return;
+    }
+    if (status && status.state === 'done' && Array.isArray(status.clips) && status.clips.length) {
+      await db.run("UPDATE jobs SET status='finalizing' WHERE id=? AND status='running'", [job.id]);
+      const claimed = await db.get('SELECT status FROM jobs WHERE id = ?', [job.id]);
+      if (!claimed || claimed.status !== 'finalizing') return;
+      for (const c of status.clips) {
+        const buf = await sandbox.fs.downloadFile(c.path);
+        const key = String(c.key).replace(/[^\w-]/g, '');
+        const CH = 1024 * 1024;
+        for (let i = 0, idx = 0; i < buf.length; i += CH, idx++) {
+          await blobs.putChunk(job.id + ':' + key, idx, buf.subarray(i, i + CH));
+        }
+        const firstSentence = String(c.text || '').split(/(?<=[.!?])\s/)[0] || '';
+        const title = String(c.text || '').trim().split(/\s+/).slice(0, 8).join(' ');
+        await db.run(
+          `INSERT INTO clips (id, job_id, project_id, user_id, rank, score, reason, hook_line, title,
+             start_s, end_s, duration_s, components, file_path, created_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          [crypto.randomUUID(), job.id, project.id, job.user_id, c.rank || 0, c.score || 0,
+           c.reason || '', firstSentence.slice(0, 200), title, c.start || 0, c.end || 0,
+           c.duration || (c.end - c.start) || 0, JSON.stringify(c.components || {}),
+           'blob:' + job.id + ':' + key, new Date().toISOString()]);
+      }
+      await db.run("UPDATE jobs SET status='done', stage='done', finished_at=? WHERE id=?",
+        [new Date().toISOString(), job.id]);
+      await db.run("UPDATE projects SET status='done' WHERE id=?", [project.id]);
+      await blobs.deleteRef(String(project.source_path || '').replace(/^blob:/, ''));
+      await sandbox.delete().catch(() => {});
+      console.log('[daytona] job ' + job.id + ' done, sandbox deleted');
+      return;
+    }
+    const dead = out.includes('NOT_RUNNING');
+    if ((status && status.state === 'failed') || dead) {
+      const runner = require('./runner');
+      const msg = status && status.error
+        ? 'Processing failed in the clip engine. ' + String(status.error).slice(0, 300)
+        : 'Render worker stopped unexpectedly. Your quota was refunded in full.';
+      await runner.failJob(job, project, msg);
+      await sandbox.delete().catch(() => {});
+    }
+  } catch (e) {
+    console.warn('[daytona] poll failed:', e.message);
+  }
 }
 
 async function deleteSandboxForJob(jobId) {
@@ -95,4 +168,4 @@ async function verifyToken(jobId, token) {
   return crypto.timingSafeEqual(Buffer.from(hash), Buffer.from(row.token_hash));
 }
 
-module.exports = { startJob, deleteSandboxForJob, verifyToken };
+module.exports = { startJob, pollJob, deleteSandboxForJob, verifyToken };

@@ -657,7 +657,11 @@ async function handle(req, res) {
 
   const jobMatch = /^\/api\/jobs\/([\w-]+)$/.exec(pathname);
   if (req.method === 'GET' && jobMatch) {
-    const job = await db.get('SELECT status, stage FROM jobs WHERE id = ? AND user_id = ?', [jobMatch[1], user.id]);
+    let job = await db.get('SELECT * FROM jobs WHERE id = ? AND user_id = ?', [jobMatch[1], user.id]);
+    if (job && job.status === 'running' && process.env.VERCEL) {
+      await daytona.pollJob(job).catch(() => {});
+      job = await db.get('SELECT status, stage FROM jobs WHERE id = ? AND user_id = ?', [jobMatch[1], user.id]);
+    }
     res.writeHead(job ? 200 : 404, { 'Content-Type': 'application/json' });
     return res.end(JSON.stringify(job || {}));
   }
