@@ -180,7 +180,7 @@ async function resolve(id) {
   for (const att of attempts) {
   /* www.youtube.com watch page is connection-reset from sandbox;
    * videoId is the PO-token content binding (proven 03:26 job). */
-  const vd = id;
+  const vd = process.env.HF_VD || id;
   const sessionCookies = '';
   const cookies = att.playerCookies === 'session' ? sessionCookies : att.playerCookies;
   let poToken = process.env.HF_POT || '';

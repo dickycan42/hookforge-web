@@ -79,14 +79,29 @@ async function startJob(job, project) {
    * resets both, so in-sandbox mint is unreliable). Bound to videoId,
    * matching ytimport.mjs content binding. Failure is non-fatal:
    * sandbox falls back to minting itself. */
-  let hfPot = '';
+  let hfPot = '', hfVd = '';
   if (project.source_type === 'link') {
     const vid = (String(project.source_url || '').match(/(?:[?&]v=|youtu\.be\/|shorts\/|live\/|embed\/)([\w-]{11})/) || [])[1];
     if (vid) {
       const { mintPoToken } = require('./pot');
+      /* POT must bind the session visitorData (binding videoId gets
+       * LOGIN_REQUIRED, proven live). youtubei player returns it in
+       * responseContext even when unplayable. */
+      for (let i = 0; i < 3 && !hfVd; i++) {
+        try {
+          const r = await fetch('https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false', {
+            method: 'POST', signal: AbortSignal.timeout(15000),
+            headers: { 'Content-Type': 'application/json', 'User-Agent': 'Mozilla/5.0' },
+            body: JSON.stringify({ context: { client: { clientName: 'WEB',
+              clientVersion: '2.20260817.01.00', hl: 'en', gl: 'US' } }, videoId: vid }) });
+          hfVd = (await r.json())?.responseContext?.visitorData || '';
+        } catch (e) { console.warn('[daytona] vd fetch try', i, e.message);
+          await new Promise(r2 => setTimeout(r2, 1500 * (i + 1))); }
+      }
+      console.log('[daytona] visitorData:', hfVd ? 'len=' + hfVd.length : 'FAILED');
       for (let i = 0; i < 2 && !hfPot; i++) {
         try {
-          hfPot = await Promise.race([mintPoToken(vid),
+          hfPot = await Promise.race([mintPoToken(hfVd || vid),
             new Promise((_, rej) => setTimeout(() => rej(new Error('mint timeout 35s')), 35000))]);
         } catch (e) { console.warn('[daytona] POT mint try', i, e.message);
           await new Promise(r => setTimeout(r, 2000 * (i + 1))); }
@@ -108,6 +123,7 @@ async function startJob(job, project) {
       // (never logged; sandbox is ephemeral and deleted after the job).
       YT_COOKIES: project.source_type === 'link' ? (process.env.YT_COOKIES || '') : '',
       HF_POT: hfPot,
+      HF_VD: hfVd,
       GEMINI_API_KEY: process.env.GEMINI_API_KEY || '',
     },
   });
