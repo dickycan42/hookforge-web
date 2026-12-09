@@ -100,18 +100,28 @@ async function viaPot(id, log) {
   const vd = (html.match(/"visitorData":"([^"]+)"/) || [])[1];
   const sessionCookies = (page.headers.getSetCookie ? page.headers.getSetCookie() : [])
     .map(c => c.split(';')[0]).join('; ');
-  const cookies = sessionCookies; // POT path: no account cookies (they 400 on VISIONOS)
   if (!vd) { log.push('pot: no visitorData'); return null; }
   const poToken = await mintPoToken(vd);
   log.push('pot: minted len=' + poToken.length);
-  for (const c of POT_CLIENTS) {
+  const acct = accountCookies();
+  // Cookie modes: session-only, then account cookies (cookie header
+  // only — SAPISIDHASH Authorization 400s on VISIONOS/ANDROID_VR).
+  const modes = [{ name: 'sess', cookie: sessionCookies, auth: {} }];
+  if (acct && acct.header) modes.push({ name: 'acct', cookie: acct.header, auth: {} });
+  const clients = [...POT_CLIENTS,
+    { clientName: 'WEB', clientVersion: '2.20260817.01.00', cn: 1,
+      ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36' }];
+  for (const c of clients) {
+   for (const mode of modes) {
+    if (c.clientName === 'WEB' && mode.name === 'sess') continue;
     const { ua, cn, ...client } = c;
     try {
       const r = await fetchJson('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'User-Agent': ua,
           'X-YouTube-Client-Name': String(cn), 'X-YouTube-Client-Version': c.clientVersion,
-          'X-Goog-Visitor-Id': vd, Cookie: cookies },
+          'X-Goog-Visitor-Id': vd, Cookie: mode.cookie,
+          ...(c.clientName === 'WEB' ? cookieAuthHeaders() : {}) },
         body: JSON.stringify({
           context: { client: { ...client, userAgent: ua, hl: 'en', gl: 'US', visitorData: vd } },
           videoId: id,
@@ -128,7 +138,7 @@ async function viaPot(id, log) {
         .sort((a, b) => (b.height || 0) - (a.height || 0));
       const auds = adaptive.filter(f => /^audio\//.test(f.mimeType || ''))
         .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
-      log.push(`pot ${c.clientName}: ${r.status} ${status || ''} muxed=${muxed.length} adaptive=${adaptive.length}`);
+      log.push(`pot ${c.clientName}/${mode.name}: ${r.status} ${status || ''} muxed=${muxed.length} adaptive=${adaptive.length}`);
       if (status !== 'OK') continue;
       const dur = Number((d.videoDetails || {}).lengthSeconds) || null;
       const title = (d.videoDetails || {}).title || '';
@@ -141,7 +151,8 @@ async function viaPot(id, log) {
         const f = muxed[0];
         return { url: f.url, duration: dur, title, via: 'pot/' + c.clientName + '-muxed', height: f.height || null };
       }
-    } catch (e) { log.push(`pot ${c.clientName}: ${e.message}`); }
+    } catch (e) { log.push(`pot ${c.clientName}/${mode.name}: ${e.message}`); }
+   }
   }
   return null;
 }
