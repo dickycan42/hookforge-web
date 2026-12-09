@@ -78,13 +78,19 @@ async function mintPoToken(contentBinding) {
   const att = html.match(/window\.ytAtN\(\s*({[\s\S]*?})\s*\)/);
   if (att) { const bg = (parseLooseJSON(att[1]) || {}).R; if (bg?.bgChallenge?.program) challenge = bg.bgChallenge; }
   if (!challenge) {
-    const r = await fetch('https://youtubei.googleapis.com/youtubei/v1/att/get?prettyPrint=false', {
-      method: 'POST', headers: { ...getHeaders(), 'Content-Type': 'application/json' },
-      body: JSON.stringify({ context: { client: { clientName: 'WEB', clientVersion: '2.20260817.01.00' } },
-        engagementType: 'ENGAGEMENT_TYPE_UNBOUND' }) });
-    const attJson = await r.json().catch(() => ({}));
-    challenge = attJson.bgChallenge;
-    if (!challenge) throw new Error('att/get http=' + r.status + ' keys=' + Object.keys(attJson).join(','));
+    let lastAtt = '';
+    for (let i = 0; i < 4 && !challenge; i++) {
+      if (i) await new Promise(r => setTimeout(r, 4000 * i));
+      const r = await fetch('https://youtubei.googleapis.com/youtubei/v1/att/get?prettyPrint=false', {
+        method: 'POST', headers: { ...getHeaders(), 'Content-Type': 'application/json' },
+        body: JSON.stringify({ context: { client: { clientName: 'WEB', clientVersion: '2.20260817.01.00', hl: 'en', gl: 'US' } },
+          engagementType: 'ENGAGEMENT_TYPE_UNBOUND' }) });
+      const attJson = await r.json().catch(() => ({}));
+      challenge = attJson.bgChallenge;
+      lastAtt = 'att/get http=' + r.status + ' ' +
+        String(attJson.error?.message || Object.keys(attJson).join(',')).slice(0, 80);
+    }
+    if (!challenge) throw new Error(lastAtt);
   }
   const { program, globalName } = challenge;
   const iurl = challenge.interpreterUrl.privateDoNotAccessOrElseTrustedResourceUrlWrappedValue;
