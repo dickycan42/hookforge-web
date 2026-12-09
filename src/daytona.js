@@ -74,6 +74,24 @@ async function startJob(job, project) {
     [job.id, tokenHash, null, new Date().toISOString()]);
 
   const topn = project.clip_mode === 'few' ? 3 : project.clip_mode === 'many' ? 8 : 5;
+  /* Mint PO token here (Vercel can reach youtube.com/google.com for
+   * the self-consistent homepage BotGuard challenge; sandbox egress
+   * resets both, so in-sandbox mint is unreliable). Bound to videoId,
+   * matching ytimport.mjs content binding. Failure is non-fatal:
+   * sandbox falls back to minting itself. */
+  let hfPot = '';
+  if (project.source_type === 'link') {
+    const vid = (String(project.source_url || '').match(/(?:[?&]v=|youtu\.be\/|shorts\/|live\/|embed\/)([\w-]{11})/) || [])[1];
+    if (vid) {
+      const { mintPoToken } = require('./pot');
+      for (let i = 0; i < 3 && !hfPot; i++) {
+        try { hfPot = await mintPoToken(vid); }
+        catch (e) { console.warn('[daytona] POT mint try', i, e.message);
+          await new Promise(r => setTimeout(r, 2000 * (i + 1))); }
+      }
+      console.log('[daytona] POT for link job:', hfPot ? 'minted len=' + hfPot.length : 'FAILED, sandbox will mint');
+    }
+  }
   const sandbox = await client().create({
     name: 'hookclip-' + job.id.slice(0, 8),
     snapshot: process.env.DAYTONA_SNAPSHOT || 'daytona-small',
@@ -87,6 +105,7 @@ async function startJob(job, project) {
       // Throwaway-account cookies for link import inside the sandbox
       // (never logged; sandbox is ephemeral and deleted after the job).
       YT_COOKIES: project.source_type === 'link' ? (process.env.YT_COOKIES || '') : '',
+      HF_POT: hfPot,
       GEMINI_API_KEY: process.env.GEMINI_API_KEY || '',
     },
   });

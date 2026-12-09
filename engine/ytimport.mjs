@@ -13,7 +13,12 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 import { execFile } from 'child_process';
 function curlFetch(url, opts = {}) {
   return new Promise((resolve, reject) => {
-    const args = ['-sS', '-L', '--max-time', '60', '--retry', '3', '--retry-all-errors', '--retry-delay', '2', '-D', '-'];
+    /* Small mint/player calls: fail fast, withRetry above handles
+     * backoff (nested curl retries made one mint take >10 min).
+     * Downloads pass opts.big for a long window. */
+    const args = ['-sS', '-L', '--connect-timeout', '10',
+      '--max-time', String(opts.big ? 300 : 25),
+      '--retry', opts.big ? '2' : '0', '--retry-all-errors', '--retry-delay', '2', '-D', '-'];
     if (opts.method === 'POST') args.push('-X', 'POST');
     for (const [k, v] of Object.entries(opts.headers || {})) args.push('-H', k + ': ' + v);
     if (opts.body) args.push('--data-binary', opts.body);
@@ -178,9 +183,12 @@ async function resolve(id) {
   const vd = id;
   const sessionCookies = '';
   const cookies = att.playerCookies === 'session' ? sessionCookies : att.playerCookies;
-  let poToken;
-  try { poToken = await mintPoToken(vd); }
-  catch (e) { log.push(att.name + ' mint: ' + causeOf(e)); continue; }
+  let poToken = process.env.HF_POT || '';
+  if (poToken) log.push(att.name + ': using web-minted POT len=' + poToken.length);
+  else {
+    try { poToken = await mintPoToken(vd); }
+    catch (e) { log.push(att.name + ' mint: ' + causeOf(e)); continue; }
+  }
   log.push(att.name + ': minted len=' + poToken.length);
   console.log('pot minted', poToken.length);
   for (const c of CLIENTS) {
@@ -227,7 +235,7 @@ async function resolve(id) {
 async function download(url, dest) {
   const acct = accountCookies();
   return withRetry('download', async () => {
-    const r = await fetch(url, { headers: { 'User-Agent': UA, Referer: 'https://www.youtube.com/',
+    const r = await fetch(url, { big: true, headers: { 'User-Agent': UA, Referer: 'https://www.youtube.com/',
       ...(acct ? { Cookie: acct.header } : {}) } });
     if (!r.ok) throw new Error('download HTTP ' + r.status);
     const buf = Buffer.from(await r.arrayBuffer());
