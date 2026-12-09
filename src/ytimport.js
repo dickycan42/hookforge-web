@@ -11,6 +11,7 @@ const db = require('./db');
 const blobs = require('./blobs');
 const quota = require('./quota');
 const crypto = require('crypto');
+const { getDispatcher } = require('./agent');
 
 const MAX_MINUTES = parseInt(process.env.HF_IMPORT_MAX_MIN || '30', 10);
 const MAX_BYTES = 220 * 1024 * 1024;
@@ -111,6 +112,7 @@ async function viaPot(id, log) {
   ];
   for (const att of attempts) {
     const page = await fetch('https://www.youtube.com/watch?v=' + id, {
+      dispatcher: getDispatcher(),
       headers: { 'User-Agent': POT_CLIENTS[0].ua, 'Accept-Language': 'en-US',
         ...(att.pageCookies ? { Cookie: att.pageCookies } : {}) } });
     const html = await page.text();
@@ -130,7 +132,7 @@ async function viaPot(id, log) {
           Cookie: att.playerCookies === 'session' ? sessionCookies : att.playerCookies };
         if (att.auth) Object.assign(headers, cookieAuthHeaders());
         const r = await fetchJson('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
-          method: 'POST', headers,
+          method: 'POST', headers, dispatcher: getDispatcher(),
           body: JSON.stringify({
             context: { client: { ...client, userAgent: ua, hl: 'en', gl: 'US', visitorData: vd } },
             videoId: id,

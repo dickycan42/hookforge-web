@@ -1,4 +1,5 @@
 'use strict';
+const { getDispatcher } = require('./agent');
 /* PO Token (BotGuard) minting, minimal port of the bgutil provider
  * flow (Brainicism/bgutil-ytdlp-pot-provider, GPL-3.0; bgutils-js MIT).
  * Datacenter IPs get LOGIN_REQUIRED from Innertube without a PO token
@@ -39,7 +40,7 @@ async function buildMinter() {
 
   // Homepage challenge: self-consistent (ytcfg, ytAtN) pair.
   const page = await fetch('https://www.youtube.com', {
-    headers: { accept: '*/*', 'accept-language': 'en-US,en;q=0.7', 'user-agent': UA },
+    headers: { accept: '*/*', 'accept-language': 'en-US,en;q=0.7', 'user-agent': UA }, dispatcher: getDispatcher(),
   });
   const html = await page.text();
   const ytcfgMatch = html.match(/ytcfg\.set\((\{.+?\})\);/s);
@@ -59,7 +60,7 @@ async function buildMinter() {
   if (!challenge) {
     const att = await fetch('https://www.youtube.com/youtubei/v1/att/get?prettyPrint=false', {
       method: 'POST',
-      headers: { ...getHeaders(), 'Content-Type': 'application/json' },
+      headers: { ...getHeaders(), 'Content-Type': 'application/json' }, dispatcher: getDispatcher(),
       body: JSON.stringify({
         context: { client: { clientName: 'WEB', clientVersion: '2.20260817.01.00' } },
         engagementType: 'ENGAGEMENT_TYPE_UNBOUND',
@@ -71,7 +72,7 @@ async function buildMinter() {
 
   const { program, globalName } = challenge;
   const interpreterUrl = challenge.interpreterUrl.privateDoNotAccessOrElseTrustedResourceUrlWrappedValue;
-  const interpreterJS = await (await fetch('https:' + interpreterUrl)).text();
+  const interpreterJS = await (await fetch('https:' + interpreterUrl, { dispatcher: getDispatcher() })).text();
   new Function(interpreterJS)();
 
   const bgClient = await BotGuardClient.create({ program, globalName, globalObject: globalThis });
@@ -79,7 +80,7 @@ async function buildMinter() {
   const botguardResponse = await bgClient.snapshot({ webPoSignalOutput });
   const itResp = await fetch(buildURL('GenerateIT'), {
     method: 'POST',
-    headers: getHeaders(),
+    headers: getHeaders(), dispatcher: getDispatcher(),
     body: JSON.stringify(['O43z0dpjhgX20SCx4KAo', botguardResponse]),
   });
   const [integrityToken, estimatedTtlSecs, mintRefreshThreshold, websafeFallbackToken] = await itResp.json();
