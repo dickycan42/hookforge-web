@@ -284,7 +284,7 @@ async function resolve(url) {
   const acct = accountCookies();
   log.push(acct ? `cookies:${acct.format}x${acct.count}${acct.sapisid ? '+sap' : ''}` : 'cookies:none');
   for (const fn of [viaPot, viaInnertube, viaCobalt, viaInvidious, viaPiped]) {
-    const got = await fn(id, log).catch(e => { log.push(fn.name + ': ' + e.message); return null; });
+    const got = await fn(id, log).catch(e => { log.push(fn.name + ': ' + String(e.message).split('\n')[0].slice(0, 90)); return null; });
     if (got && got.url) { got.log = log; return got; }
   }
   const err = new Error('LINK_IMPORT_FAILED [' + log.join(' | ').slice(0, 300) + ']: YouTube would not hand over this video. Your quota was refunded in full.');
