@@ -127,6 +127,6 @@ try {
   console.log('import done via', got.via, 'duration', got.duration);
 } catch (e) {
   writeStatus({ state: 'failed', error: 'LINK_IMPORT_FAILED ' + String(e.message || e).slice(0, 120) + ' cause=' + String(e.cause?.code || e.cause?.message || '').slice(0, 120) });
-  console.error('import failed', e);
+  console.error('import failed', e.message, 'cause=', e.cause?.code, e.cause?.message, e.stack?.split('\n')[1]);
   process.exit(1);
 }
