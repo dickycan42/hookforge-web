@@ -176,6 +176,9 @@ async function runJob(jobId) {
 }
 
 async function failJob(job, project, message) {
+  const fresh = await db.get('SELECT status, quota_minutes FROM jobs WHERE id = ?', [job.id]);
+  if (!fresh || fresh.status === 'done' || fresh.status === 'failed') return;
+  job = { ...job, quota_minutes: fresh.quota_minutes };
   await db.run("UPDATE jobs SET status='failed', stage='failed', error=?, finished_at=? WHERE id=?",
     [message, new Date().toISOString(), job.id]);
   await db.run("UPDATE projects SET status='failed' WHERE id=?", [project.id]);

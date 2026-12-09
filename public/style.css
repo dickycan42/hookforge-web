@@ -71,3 +71,5 @@ td.neg{color:#b3261e}td.pos{color:var(--good)}
 .history li{margin:6px 0}
 .ctafinal{text-align:left}
 @media (max-width:640px){ .herolink{flex-direction:column} .hero{padding:40px 0 28px} }
+.btn.danger{background:#b3261e;border-color:#b3261e;color:#fff}
+.stages li.current{font-weight:700}

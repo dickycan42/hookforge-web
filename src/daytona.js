@@ -85,8 +85,18 @@ async function startJob(job, project) {
  * job: sync stage, finalize clips when the worker is done, fail +
  * refund when it died. Safe to call repeatedly; finalization is
  * claimed by flipping status running -> finalizing. */
+const JOB_TIMEOUT_MS = (parseInt(process.env.HF_JOB_TIMEOUT_MIN || '20', 10)) * 60 * 1000;
 async function pollJob(job) {
-  if (!job || !['running','finalizing'].includes(job.status) || !process.env.DAYTONA_API_KEY) return;
+  if (!job || !['running','finalizing','queued'].includes(job.status)) return;
+  const started = new Date(job.started_at || job.created_at).getTime();
+  if (started && Date.now() - started > JOB_TIMEOUT_MS) {
+    const project = await db.get('SELECT * FROM projects WHERE id = ?', [job.project_id]);
+    const runner = require('./runner');
+    await runner.failJob(job, project, 'TIMEOUT: processing exceeded 20 minutes and was stopped. Your quota was refunded in full.');
+    await deleteSandboxForJob(job.id);
+    return;
+  }
+  if (!process.env.DAYTONA_API_KEY) return;
   const row = await db.get('SELECT sandbox_id FROM job_worker WHERE job_id = ?', [job.id]);
   if (!row || !row.sandbox_id) return;
   const project = await db.get('SELECT * FROM projects WHERE id = ?', [job.project_id]);
@@ -106,7 +116,7 @@ async function pollJob(job) {
     }
     if (status && status.state === 'done' && Array.isArray(status.clips) && status.clips.length) {
       if (job.status === 'running') {
-        await db.run("UPDATE jobs SET status='finalizing' WHERE id=? AND status='running'", [job.id]);
+        await db.run("UPDATE jobs SET status='finalizing', stage='finalize' WHERE id=? AND status='running'", [job.id]);
       }
       // Idempotent resume: a previous finalize may have timed out
       // mid-way (60s function cap); start clip rows clean.

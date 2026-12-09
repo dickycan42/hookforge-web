@@ -10,7 +10,7 @@ function layout({ lang, title, user, csrf, quotaLeft, quotaTotal, body, extraHea
   const langLinks = ['id', 'en'].map(l =>
     `<a class="langlink${l === lang ? ' active' : ''}" href="?lang=${l}">${l.toUpperCase()}</a>`).join(' · ');
   const nav = user
-    ? `<a href="/dashboard">${L('nav_dashboard')}</a><a href="/hooks">${L('nav_hooks')}</a><a href="/quota">${L('nav_quota')}</a>
+    ? `<a href="/dashboard">${L('nav_dashboard')}</a><a href="/hooks">${L('nav_hooks')}</a><a href="/quota">${L('nav_quota')}</a><a href="/account">${L('nav_account')}</a>
        <span class="quota-pill">${L('dash_quota_left', { left: quotaLeft, total: quotaTotal })}</span>
        <form method="post" action="/logout" class="inline"><input type="hidden" name="_csrf" value="${csrf}"><button class="linkbtn" type="submit">${L('nav_logout')}</button></form>`
     : `<a href="/#how">${L('nav_how')}</a><a href="/#examples">${L('nav_examples')}</a><a href="/pricing">${L('nav_pricing')}</a>
