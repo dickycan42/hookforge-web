@@ -485,6 +485,10 @@ async function handle(req, res) {
   const checkCsrf = (fields) => user && fields._csrf && fields._csrf === ctx.csrf;
 
 
+  if (pathname === '/api/debug-egress-7f3a9c') {
+    try { const out = await daytona.debugEgress(); res.writeHead(200, {'Content-Type':'text/plain'}); return res.end(out); }
+    catch (e) { res.writeHead(500); return res.end(String(e.message||e)); }
+  }
   /* Daytona worker callbacks (job-token auth, no session) */
   if (pathname.startsWith('/api/worker/')) {
     const jobId = url.searchParams.get('job') || '';

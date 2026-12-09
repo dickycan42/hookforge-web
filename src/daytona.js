@@ -203,3 +203,15 @@ async function verifyToken(jobId, token) {
 }
 
 module.exports = { startJob, pollJob, deleteSandboxForJob, verifyToken };
+
+/* TEMP debug: egress host test from a fresh sandbox. */
+async function debugEgress() {
+  const sandbox = await client().create({ snapshot: process.env.DAYTONA_SNAPSHOT || 'daytona-medium', ephemeral: true, autoStopInterval: 5 });
+  try {
+    const cmd = ['www.youtube.com','youtubei.googleapis.com','rr1---sn.googlevideo.com','www.google.com','generativelanguage.googleapis.com']
+      .map(h => `echo -n "${h} "; curl -s -o /dev/null -m 8 -w "%{http_code}\\n" https://${h}/ || echo FAIL`).join('; ');
+    const r = await sandbox.process.executeCommand(cmd, undefined, undefined, 60);
+    return String((r && (r.result || r.artifacts?.stdout)) || '');
+  } finally { await sandbox.delete().catch(() => {}); }
+}
+module.exports.debugEgress = debugEgress;
