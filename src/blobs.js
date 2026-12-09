@@ -9,8 +9,8 @@ const db = require('./db');
 const CHUNK = 2 * 1024 * 1024;
 
 async function putChunk(ref, idx, buf) {
-  await db.run('DELETE FROM blob_chunks WHERE ref_id = ? AND idx = ?', [ref, idx]);
-  await db.run('INSERT INTO blob_chunks (ref_id, idx, data) VALUES (?,?,?)',
+  await db.run('INSERT INTO blob_chunks (ref_id, idx, data) VALUES (?,?,?) ' +
+    'ON CONFLICT (ref_id, idx) DO UPDATE SET data = excluded.data',
     [ref, idx, buf.toString('base64')]);
 }
 

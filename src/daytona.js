@@ -86,7 +86,7 @@ async function startJob(job, project) {
  * refund when it died. Safe to call repeatedly; finalization is
  * claimed by flipping status running -> finalizing. */
 async function pollJob(job) {
-  if (!job || job.status !== 'running' || !process.env.DAYTONA_API_KEY) return;
+  if (!job || !['running','finalizing'].includes(job.status) || !process.env.DAYTONA_API_KEY) return;
   const row = await db.get('SELECT sandbox_id FROM job_worker WHERE job_id = ?', [job.id]);
   if (!row || !row.sandbox_id) return;
   const project = await db.get('SELECT * FROM projects WHERE id = ?', [job.project_id]);
@@ -105,13 +105,16 @@ async function pollJob(job) {
       return;
     }
     if (status && status.state === 'done' && Array.isArray(status.clips) && status.clips.length) {
-      await db.run("UPDATE jobs SET status='finalizing' WHERE id=? AND status='running'", [job.id]);
-      const claimed = await db.get('SELECT status FROM jobs WHERE id = ?', [job.id]);
-      if (!claimed || claimed.status !== 'finalizing') return;
+      if (job.status === 'running') {
+        await db.run("UPDATE jobs SET status='finalizing' WHERE id=? AND status='running'", [job.id]);
+      }
+      // Idempotent resume: a previous finalize may have timed out
+      // mid-way (60s function cap); start clip rows clean.
+      await db.run('DELETE FROM clips WHERE job_id = ?', [job.id]);
       for (const c of status.clips) {
         const buf = await sandbox.fs.downloadFile(c.path);
         const key = String(c.key).replace(/[^\w-]/g, '');
-        const CH = 1024 * 1024;
+        const CH = 2 * 1024 * 1024;
         for (let i = 0, idx = 0; i < buf.length; i += CH, idx++) {
           await blobs.putChunk(job.id + ':' + key, idx, buf.subarray(i, i + CH));
         }
