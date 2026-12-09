@@ -14,7 +14,7 @@ JOB = os.environ["HF_JOB_ID"]
 TOKEN = os.environ["HF_JOB_TOKEN"]
 BASE = os.environ.get("HF_CALLBACK", "https://www.hookforge.cv").rstrip("/")
 HERE = os.path.dirname(os.path.abspath(__file__))
-CHUNK = 2 * 1024 * 1024
+CHUNK = 1024 * 1024
 
 
 def req(method, path, data=None, ctype="application/octet-stream"):

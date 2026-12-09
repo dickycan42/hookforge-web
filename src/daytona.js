@@ -50,11 +50,12 @@ async function startJob(job, project) {
     [new Date().toISOString(), job.id]);
   await db.run("UPDATE projects SET status='processing' WHERE id=?", [project.id]);
 
+  await sandbox.fs.createFolder('/tmp/engine', '755').catch(() => {});
   for (const name of ['hookclip.py', 'worker.py']) {
     const data = fs.readFileSync(path.join(ENGINE_DIR, name));
     await sandbox.fs.uploadFile(data, '/tmp/engine/' + name);
   }
-  await sandbox.process.exec(
+  await sandbox.process.executeCommand(
     'mkdir -p /tmp/engine/work /tmp/engine/clips /tmp/engine/qa && ' +
     'nohup python3 /tmp/engine/worker.py > /tmp/engine/worker.log 2>&1 & echo started',
     undefined, undefined, 60);

@@ -249,7 +249,7 @@ function newProjectPage(ctx, error) {
           v.src = URL.createObjectURL(file);
         });
         const uploadId = (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()));
-        const CH = 2 * 1024 * 1024;
+        const CH = 1024 * 1024;
         const n = Math.ceil(file.size / CH);
         for (let i = 0; i < n; i++) {
           btn.textContent = Math.round(i / n * 100) + '%';
