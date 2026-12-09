@@ -41,7 +41,8 @@ function curlFetch(url, opts = {}) {
       const setCookies = [...head.matchAll(/^set-cookie:\s*(.+)$/gim)].map(m => m[1].trim());
       resolve({
         status, ok: status >= 200 && status < 300,
-        headers: { getSetCookie: () => setCookies, get: () => null },
+        headers: { getSetCookie: () => setCookies,
+          get: (n) => (head.match(new RegExp('^' + n + ':\\s*(.+)$', 'im')) || [])[1]?.trim() || null },
         text: async () => body.toString(),
         json: async () => JSON.parse(body.toString()),
         arrayBuffer: async () => body.buffer.slice(body.byteOffset, body.byteOffset + body.length),
@@ -234,16 +235,42 @@ async function resolve(id) {
 
 async function download(url, dest) {
   const acct = accountCookies();
-  return withRetry('download', async () => {
-    const r = await fetch(url, { big: true, headers: { 'User-Agent': UA, Referer: 'https://www.youtube.com/',
-      ...(acct ? { Cookie: acct.header } : {}) } });
-    if (!r.ok) throw new Error('download HTTP ' + r.status);
-    const buf = Buffer.from(await r.arrayBuffer());
-    if (buf.length < 10000) throw new Error('download too small ' + buf.length);
-    fs.writeFileSync(dest, buf);
-    console.log('downloaded', dest, buf.length);
-    return buf.length;
-  }, 5);
+  const hdrs = { 'User-Agent': UA, Referer: 'https://www.youtube.com/',
+    ...(acct ? { Cookie: acct.header } : {}) };
+  /* googlevideo resets long transfers from sandbox egress; ranged
+   * 2MB chunks with per-chunk retry get through. */
+  const probe = await withRetry('download-probe', async () => {
+    const r = await fetch(url, { big: true, headers: { ...hdrs, Range: 'bytes=0-1023' } });
+    if (r.status !== 206 && !r.ok) throw new Error('probe HTTP ' + r.status);
+    const total = Number((r.headers.get('content-range') || '').split('/')[1]) || 0;
+    return { total, first: Buffer.from(await r.arrayBuffer()) };
+  }, 6);
+  if (!probe.total) { /* server ignored Range: whole body already here */
+    if (probe.first.length < 10000) throw new Error('download too small ' + probe.first.length);
+    fs.writeFileSync(dest, probe.first);
+    console.log('downloaded', dest, probe.first.length);
+    return probe.first.length;
+  }
+  const CH = 2 * 1024 * 1024;
+  const fd = fs.openSync(dest, 'w');
+  let done = 0;
+  try {
+    for (let start = 0; start < probe.total; start += CH) {
+      const end = Math.min(probe.total - 1, start + CH - 1);
+      const buf = await withRetry('download-chunk@' + start, async () => {
+        const r = await fetch(url, { big: true,
+          headers: { ...hdrs, Range: `bytes=${start}-${end}` } });
+        if (r.status !== 206) throw new Error('chunk HTTP ' + r.status);
+        const b = Buffer.from(await r.arrayBuffer());
+        if (b.length !== end - start + 1) throw new Error('chunk len ' + b.length);
+        return b;
+      }, 8);
+      fs.writeSync(fd, buf, 0, buf.length, start);
+      done += buf.length;
+    }
+  } finally { fs.closeSync(fd); }
+  console.log('downloaded', dest, done, 'of', probe.total);
+  return done;
 }
 
 const url = process.env.HF_YT_URL || '';
