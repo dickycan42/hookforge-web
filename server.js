@@ -85,6 +85,18 @@ function sendFile(req, res, filePath, downloadName) {
   });
 }
 
+function fmtSize(bytes) {
+  if (!bytes) return '';
+  const mb = bytes / 1048576;
+  return (mb >= 10 ? mb.toFixed(0) : mb.toFixed(1)).replace('.', ',') + ' MB';
+}
+function friendlyError(lang, raw) {
+  const s = String(raw || '');
+  if (/TIMEOUT|too long/i.test(s)) return t(lang, 'fail_timeout');
+  if (/link|youtube/i.test(s)) return t(lang, 'fail_link');
+  if (/engine|worker|sandbox|render/i.test(s)) return t(lang, 'fail_engine');
+  return t(lang, 'fail_generic');
+}
 function fmtDur(lang, seconds) {
   if (seconds == null) return '—';
   const s = Math.round(seconds);
@@ -252,7 +264,7 @@ function newProjectPage(ctx, error) {
         const CH = 1024 * 1024;
         const n = Math.ceil(file.size / CH);
         for (let i = 0; i < n; i++) {
-          btn.textContent = Math.round(i / n * 100) + '%';
+          btn.textContent = '${t(ctx.lang, 'upload_sending')} ' + Math.round(i / n * 100) + '%';
           const r = await fetch('/api/upload/chunk?upload=' + uploadId + '&idx=' + i, {
             method: 'POST', headers: { 'x-csrf': '${ctx.csrf}' },
             body: file.slice(i * CH, (i + 1) * CH) });
@@ -263,9 +275,10 @@ function newProjectPage(ctx, error) {
         fd.set('upload_id', uploadId);
         fd.set('filename', file.name);
         fd.set('duration_seconds', String(duration || 0));
+        btn.textContent = '${t(ctx.lang, 'upload_finishing')}';
         const r = await fetch('/projects/new', { method: 'POST', body: new URLSearchParams(fd) });
         if (r.redirected) location.href = r.url; else location.reload();
-      } catch (err) { btn.disabled = false; alert(String(err)); }
+      } catch (err) { btn.disabled = false; btn.textContent = '${t(ctx.lang, 'new_submit')}'; alert('${t(ctx.lang, 'upload_err')}'); }
     });
     </script>
   </section>`;
@@ -283,7 +296,7 @@ function projectOptions(ctx) {
     </select></label>`;
 }
 
-const STAGES = ['queued', 'ingest', 'transcribe', 'score', 'render', 'done'];
+const STAGES = ['queued', 'ingest', 'transcribe', 'score', 'render', 'finalize', 'done'];
 
 async function projectPage(ctx, project, flashError) {
   const { lang, user } = ctx;
@@ -301,14 +314,30 @@ async function projectPage(ctx, project, flashError) {
       : `<p>${L('proj_estimate', { min: minutes, left })}</p>
          <form method="post" action="/projects/${project.id}/process"><input type="hidden" name="_csrf" value="${ctx.csrf}"><button class="btn" type="submit">${L('proj_process_btn')}</button></form>`;
   } else if (project.status === 'queued' || project.status === 'processing') {
-    const cur = job ? job.stage : 'queued';
+    const cur = job && job.status === 'finalizing' ? 'finalize' : (job ? job.stage : 'queued');
     const idx = Math.max(0, STAGES.indexOf(cur));
-    action = `<h3>${L('proj_stage')}</h3><ol class="stages">${STAGES.slice(0, 5).map((s, i) =>
-      `<li class="${i < idx ? 'done' : i === idx ? 'current' : ''}">${L('stage_' + s)}</li>`).join('')}</ol>
+    const durMin = (project.duration_seconds || 60) / 60;
+    const etaA = Math.max(2, Math.round(2 + durMin * 1.2));
+    const etaB = etaA + 2;
+    const startedMs = job ? new Date(job.started_at || job.created_at).getTime() : Date.now();
+    action = `<h3>${L('proj_stage')}: <span id="stageNow">${L('stage_' + (STAGES[idx] || 'queued'))}</span></h3>
+      <ol class="stages" id="stageList">${STAGES.slice(0, 6).map((st, i) =>
+      `<li data-stage="${st}" class="${i < idx ? 'done' : i === idx ? 'current' : ''}">${L('stage_' + st)}</li>`).join('')}</ol>
+      <p class="muted">${L('proj_elapsed')}: <strong id="elapsed">0:00</strong> · ${L('proj_eta', { a: etaA, b: etaB })}</p>
       <p class="muted">${L('proj_working_note')}</p>
-      <script>setInterval(async()=>{try{const r=await fetch('/api/jobs/${job ? job.id : ''}');const j=await r.json();if(j.status==='done'||j.status==='failed')location.reload();}catch(e){}},5000);</script>`;
+      <script>
+      const STAGES=${JSON.stringify(STAGES)}, LABELS=${JSON.stringify(Object.fromEntries(STAGES.map(st=>[st,L('stage_'+st)])))}, T0=${startedMs};
+      const tick=()=>{const s=Math.max(0,Math.floor((Date.now()-T0)/1000));document.getElementById('elapsed').textContent=Math.floor(s/60)+':'+String(s%60).padStart(2,'0');};
+      tick(); setInterval(tick,1000);
+      setInterval(async()=>{try{const r=await fetch('/api/jobs/${job ? job.id : ''}');const j=await r.json();
+        if(j.status==='done'||j.status==='failed'){location.reload();return;}
+        const cur=j.status==='finalizing'?'finalize':j.stage; const idx=Math.max(0,STAGES.indexOf(cur));
+        document.getElementById('stageNow').textContent=LABELS[cur]||cur;
+        document.querySelectorAll('#stageList li').forEach((li,i)=>{li.className=i<idx?'done':i===idx?'current':'';});
+      }catch(e){}},4000);
+      </script>`;
   } else if (project.status === 'failed') {
-    action = `<p class="error">${esc(job && job.error ? job.error : '')}</p><p>${L('proj_failed_note')}</p>
+    action = `<p class="error">${esc(friendlyError(lang, job && job.error))}</p>
       <form method="post" action="/projects/${project.id}/process"><input type="hidden" name="_csrf" value="${ctx.csrf}"><button class="btn" type="submit">${L('proj_retry')}</button></form>`;
   } else if (project.status === 'done') {
     action = `<p><a class="btn" href="/projects/${project.id}/clips">${L('proj_view_clips')}</a></p>`;
@@ -328,6 +357,13 @@ async function clipsPage(ctx, project) {
   const { lang } = ctx;
   const L = (k, v) => t(lang, k, v);
   const clips = await db.all('SELECT * FROM clips WHERE project_id = ? ORDER BY score DESC', [project.id]);
+  for (const c of clips) {
+    try {
+      c.size = String(c.file_path).startsWith('blob:')
+        ? await blobs.totalSize(c.file_path.slice(5))
+        : fs.statSync(c.file_path).size;
+    } catch { c.size = 0; }
+  }
   const body = `
   <section class="band">
     <h1>${L('clips_title')} — ${esc(project.title)}</h1>
@@ -338,12 +374,31 @@ async function clipsPage(ctx, project) {
         <div class="clipmeta">${scoreBadge(lang, c.score)}<span class="muted">${L('clip_duration')}: ${esc(fmtDur(lang, c.duration_s))} · ${L('clip_range')}: ${esc(fmtDur(lang, c.start_s))}–${esc(fmtDur(lang, c.end_s))}</span></div>
         <p class="hookline">“${esc(c.hook_line)}”</p>
         <p class="reason">${esc(c.reason)}</p>
-        <a class="btn ghost" href="/clips/${c.id}/download">${L('clip_download')}</a>
+        <a class="btn" href="/clips/${c.id}/download">${L('clip_download_mp4')}${c.size ? ' · ' + fmtSize(c.size) : ''}</a>
       </article>`).join('')}
     </div>
     <p><a href="/projects/${project.id}">← ${esc(project.title)}</a></p>
   </section>`;
   return layout({ ...ctx, title: L('clips_title'), body });
+}
+
+function accountPage(ctx, error) {
+  const { lang, user } = ctx;
+  const L = (k, v) => t(lang, k, v);
+  const body = `
+  <section class="band narrow">
+    <h1>${L('account_title')}</h1>
+    <p class="sub">${esc(user.name)} · ${esc(user.email)}</p>
+    <h3>${L('account_delete_t')}</h3>
+    <p>${L('account_delete_note')}</p>
+    ${error ? `<p class="error">${esc(error)}</p>` : ''}
+    <form method="post" action="/account/delete" onsubmit="return confirm('${L('account_delete_note')}')">
+      <input type="hidden" name="_csrf" value="${ctx.csrf}">
+      <label>${L('account_delete_pw')}<input type="password" name="password" required></label>
+      <button class="btn danger" type="submit">${L('account_delete_btn')}</button>
+    </form>
+  </section>`;
+  return layout({ ...ctx, title: L('account_title'), body });
 }
 
 async function quotaPage(ctx) {
@@ -550,6 +605,35 @@ async function handle(req, res) {
 
   if (req.method === 'GET' && pathname === '/dashboard') return sendHtml(await dashboardPage(ctx));
   if (req.method === 'GET' && pathname === '/quota') return sendHtml(await quotaPage(ctx));
+  if (req.method === 'GET' && pathname === '/account') return sendHtml(accountPage(ctx));
+  if (req.method === 'POST' && pathname === '/account/delete') {
+    const fields = await readUrlencoded(req);
+    if (!checkCsrf(fields)) { res.writeHead(403); return res.end('csrf'); }
+    if (!auth.verifyPassword(String(fields.password || ''), user.password_hash)) {
+      return sendHtml(accountPage(ctx, t(lang, 'account_delete_err')));
+    }
+    const myJobs = await db.all('SELECT id FROM jobs WHERE user_id = ?', [user.id]);
+    for (const j of myJobs) await daytona.deleteSandboxForJob(j.id).catch(() => {});
+    const myClips = await db.all('SELECT file_path FROM clips WHERE user_id = ?', [user.id]);
+    for (const c of myClips) {
+      if (String(c.file_path).startsWith('blob:')) await blobs.deleteRef(c.file_path.slice(5));
+    }
+    const myProjects = await db.all('SELECT source_path FROM projects WHERE user_id = ?', [user.id]);
+    for (const p of myProjects) {
+      if (String(p.source_path || '').startsWith('blob:')) await blobs.deleteRef(p.source_path.slice(5));
+    }
+    await db.run("DELETE FROM blob_chunks WHERE ref_id LIKE ?", [user.id + ':%']);
+    for (const j of myJobs) await db.run('DELETE FROM job_worker WHERE job_id = ?', [j.id]);
+    await db.run('DELETE FROM clips WHERE user_id = ?', [user.id]);
+    await db.run('DELETE FROM jobs WHERE user_id = ?', [user.id]);
+    await db.run('DELETE FROM projects WHERE user_id = ?', [user.id]);
+    await db.run('DELETE FROM quota_ledger WHERE user_id = ?', [user.id]);
+    await db.run('DELETE FROM hook_analyses WHERE user_id = ?', [user.id]);
+    await db.run('DELETE FROM sessions WHERE user_id = ?', [user.id]);
+    await db.run('DELETE FROM users WHERE id = ?', [user.id]);
+    res.setHeader('Set-Cookie', 'hf_session=; Path=/; HttpOnly; Max-Age=0');
+    return redirect('/');
+  }
   if (req.method === 'GET' && pathname === '/hooks') return sendHtml(await hooksPage(ctx, null));
   if (req.method === 'POST' && pathname === '/hooks') {
     const fields = await readUrlencoded(req);
@@ -658,10 +742,11 @@ async function handle(req, res) {
   const jobMatch = /^\/api\/jobs\/([\w-]+)$/.exec(pathname);
   if (req.method === 'GET' && jobMatch) {
     let job = await db.get('SELECT * FROM jobs WHERE id = ? AND user_id = ?', [jobMatch[1], user.id]);
-    if (job && ['running','finalizing'].includes(job.status) && process.env.VERCEL) {
+    if (job && ['queued','running','finalizing'].includes(job.status)) {
       await daytona.pollJob(job).catch(() => {});
-      job = await db.get('SELECT status, stage FROM jobs WHERE id = ? AND user_id = ?', [jobMatch[1], user.id]);
+      job = await db.get('SELECT status, stage, started_at, created_at FROM jobs WHERE id = ? AND user_id = ?', [jobMatch[1], user.id]);
     }
+    if (job) job.elapsed_s = Math.max(0, Math.floor((Date.now() - new Date(job.started_at || job.created_at).getTime()) / 1000));
     res.writeHead(job ? 200 : 404, { 'Content-Type': 'application/json' });
     return res.end(JSON.stringify(job || {}));
   }
@@ -675,7 +760,7 @@ async function handle(req, res) {
       const ref = clip.file_path.slice(5);
       const n = await blobs.chunkCount(ref);
       if (!n) { res.writeHead(404); return res.end('not found'); }
-      const headers = { 'Content-Type': 'video/mp4' };
+      const headers = { 'Content-Type': 'video/mp4', 'Content-Length': await blobs.totalSize(ref) };
       if (dlMatch) headers['Content-Disposition'] = 'attachment; filename="hookforge-clip.mp4"';
       res.writeHead(200, headers);
       for (let i = 0; i < n; i++) { const c = await blobs.getChunk(ref, i); if (c) res.write(c); }
