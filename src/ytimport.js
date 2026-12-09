@@ -242,7 +242,7 @@ async function resolve(url) {
     const got = await fn(id, log).catch(e => { log.push(fn.name + ': ' + e.message); return null; });
     if (got && got.url) { got.log = log; return got; }
   }
-  const err = new Error('LINK_IMPORT_FAILED: YouTube would not hand over this video (it may be private, age-restricted, or blocked). Please upload the video file instead. Your quota was refunded in full.');
+  const err = new Error('LINK_IMPORT_FAILED: YouTube would not hand over this video. Please upload the video file instead. Your quota was refunded in full. [' + log.join(' | ').slice(0, 350) + ']');
   err.log = log;
   throw err;
 }
