@@ -46,6 +46,19 @@ function curlFetch(url, opts = {}) {
 }
 const fetch = curlFetch;
 
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+/* Sandbox egress resets google/youtube hosts intermittently; every
+ * mint step retries with backoff instead of failing the whole job. */
+async function withRetry(label, fn, tries = 6) {
+  let last;
+  for (let i = 0; i < tries; i++) {
+    try { return await fn(i); }
+    catch (e) { last = e; console.log(label, 'try', i, 'failed', String(e.message||e).slice(0,80));
+      if (i < tries - 1) await sleep(Math.min(20000, 1500 * 2 ** i) + Math.random() * 1000); }
+  }
+  throw new Error(label + ': ' + String(last?.message || last).slice(0, 100));
+}
+
 const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15';
 
 function writeStatus(obj) {
@@ -65,13 +78,8 @@ async function mintPoToken(contentBinding) {
   const { BotGuardClient } = await import('bgutils-js/botguard');
   const { WebPoMinter } = await import('bgutils-js/webpo');
   const { buildURL, getHeaders, parseLooseJSON } = await import('bgutils-js/utils');
-  let html = '';
-  try {
-    const page = await fetch('https://www.youtube.com', {
-      headers: { accept: '*/*', 'accept-language': 'en-US,en;q=0.7', 'user-agent': UA } });
-    html = await page.text();
-  } catch { /* sandbox egress resets www.youtube.com; att/get below
-               goes via youtubei.googleapis.com which is reachable */ }
+  let html = ''; /* www.youtube.com is connection-reset from sandbox
+   * egress; att/get via youtubei.googleapis.com below is the path. */
   const ytcfg = html.match(/ytcfg\.set\((\{.+?\})\);/s);
   if (ytcfg) { try { const o = { config_: JSON.parse(ytcfg[1]) }; globalThis.yt = o; globalThis.window.yt = o; } catch {} }
   let challenge = null;
@@ -79,15 +87,17 @@ async function mintPoToken(contentBinding) {
   if (att) { const bg = (parseLooseJSON(att[1]) || {}).R; if (bg?.bgChallenge?.program) challenge = bg.bgChallenge; }
   if (!challenge) {
     let lastAtt = '';
-    for (let i = 0; i < 4 && !challenge; i++) {
-      if (i) await new Promise(r => setTimeout(r, 4000 * i));
+    for (let i = 0; i < 6 && !challenge; i++) {
+      if (i) await sleep(Math.min(20000, 2000 * 2 ** i) + Math.random() * 1000);
       const bgHeaders = getHeaders();
       delete bgHeaders['content-type']; // duplicate case-variant header
       // makes youtubei parse the JSON body as JSPB protobuf -> 400
-      const r = await fetch('https://youtubei.googleapis.com/youtubei/v1/att/get?prettyPrint=false', {
+      let r;
+      try { r = await fetch('https://youtubei.googleapis.com/youtubei/v1/att/get?prettyPrint=false', {
         method: 'POST', headers: { ...bgHeaders, 'Content-Type': 'application/json' },
         body: JSON.stringify({ context: { client: { clientName: 'WEB', clientVersion: '2.20260817.01.00', hl: 'en', gl: 'US' } },
-          engagementType: 'ENGAGEMENT_TYPE_UNBOUND' }) });
+          engagementType: 'ENGAGEMENT_TYPE_UNBOUND' }) }); }
+      catch (e) { lastAtt = 'att/get ' + String(e.message||e).slice(0,80); continue; }
       const attJson = await r.json().catch(() => ({}));
       challenge = attJson.bgChallenge;
       lastAtt = 'att/get http=' + r.status + ' ' +
@@ -97,13 +107,25 @@ async function mintPoToken(contentBinding) {
   }
   const { program, globalName } = challenge;
   const iurl = challenge.interpreterUrl.privateDoNotAccessOrElseTrustedResourceUrlWrappedValue;
-  new Function(await (await fetch('https:' + iurl)).text())();
+  /* Interpreter lives on www.google.com (reset-prone in sandbox). */
+  const interpJs = await withRetry('interpreter', async () => {
+    const r = await fetch('https:' + iurl, { headers: { 'user-agent': UA } });
+    const t = await r.text();
+    if (!r.ok || t.length < 10000) throw new Error('http=' + r.status + ' len=' + t.length);
+    return t;
+  });
+  new Function(interpJs)();
   const bgClient = await BotGuardClient.create({ program, globalName, globalObject: globalThis });
   const webPoSignalOutput = [];
   const botguardResponse = await bgClient.snapshot({ webPoSignalOutput });
-  const it = await fetch(buildURL('GenerateIT'), { method: 'POST', headers: getHeaders(),
-    body: JSON.stringify(['O43z0dpjhgX20SCx4KAo', botguardResponse]) });
-  const [integrityToken, estimatedTtlSecs, mintRefreshThreshold, websafeFallbackToken] = await it.json();
+  const [integrityToken, estimatedTtlSecs, mintRefreshThreshold, websafeFallbackToken] =
+    await withRetry('GenerateIT', async () => {
+      const it = await fetch(buildURL('GenerateIT'), { method: 'POST', headers: getHeaders(),
+        body: JSON.stringify(['O43z0dpjhgX20SCx4KAo', botguardResponse]) });
+      const j = await it.json().catch(() => null);
+      if (!it.ok || !Array.isArray(j) || !j[0]) throw new Error('http=' + it.status);
+      return j;
+    });
   const minter = await WebPoMinter.create(
     { integrityToken, estimatedTtlSecs, mintRefreshThreshold, websafeFallbackToken }, webPoSignalOutput);
   return minter.mintAsWebsafeString(contentBinding);
@@ -151,22 +173,10 @@ async function resolve(id) {
     ...(acct ? [{ name: 'pot+acct', pageCookies: acct.header, playerCookies: acct.header }] : []),
   ];
   for (const att of attempts) {
-  let page;
-  try {
-    page = await fetch('https://www.youtube.com/watch?v=' + id,
-      { headers: { 'User-Agent': UA, 'Accept-Language': 'en-US',
-        ...(att.pageCookies ? { Cookie: att.pageCookies } : {}) } });
-  } catch (e) {
-    /* www.youtube.com is connection-reset from sandbox egress, but
-     * youtubei.googleapis.com is reachable (probe 405). Fall through
-     * with the videoId as PO-token content binding. */
-    log.push(att.name + ' watch fetch: ' + causeOf(e).slice(0, 60));
-    page = null;
-  }
-  const html = page ? await page.text() : '';
-  const vd = (html.match(/"visitorData":"([^"]+)"/) || [])[1] || id;
-  const sessionCookies = (page?.headers.getSetCookie ? page.headers.getSetCookie() : [])
-    .map(c => c.split(';')[0]).join('; ');
+  /* www.youtube.com watch page is connection-reset from sandbox;
+   * videoId is the PO-token content binding (proven 03:26 job). */
+  const vd = id;
+  const sessionCookies = '';
   const cookies = att.playerCookies === 'session' ? sessionCookies : att.playerCookies;
   let poToken;
   try { poToken = await mintPoToken(vd); }
@@ -177,7 +187,8 @@ async function resolve(id) {
     const { ua, cn, ...client } = c;
     let r;
     try {
-    r = await fetch('https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false', {
+    r = await withRetry('player ' + c.clientName, async () => {
+      const rr = await fetch('https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'User-Agent': ua,
         'X-YouTube-Client-Name': String(cn), 'X-YouTube-Client-Version': c.clientVersion,
@@ -187,6 +198,9 @@ async function resolve(id) {
           ...(vd !== id ? { visitorData: vd } : {}) } },
         videoId: id, serviceIntegrityDimensions: { poToken },
         playbackContext: { contentPlaybackContext: { html5Preference: 'HTML5_PREF_WANTS' } } }) });
+      if (rr.status >= 500) throw new Error('http=' + rr.status);
+      return rr;
+    }, 4);
     const d = await r.json().catch(() => ({}));
     const sd = d.streamingData || {};
     const adaptive = (sd.adaptiveFormats || []).filter(f => f.url);
@@ -212,13 +226,16 @@ async function resolve(id) {
 
 async function download(url, dest) {
   const acct = accountCookies();
-  const r = await fetch(url, { headers: { 'User-Agent': UA, Referer: 'https://www.youtube.com/',
-    ...(acct ? { Cookie: acct.header } : {}) } });
-  if (!r.ok) throw new Error('download HTTP ' + r.status);
-  const buf = Buffer.from(await r.arrayBuffer());
-  fs.writeFileSync(dest, buf);
-  console.log('downloaded', dest, buf.length);
-  return buf.length;
+  return withRetry('download', async () => {
+    const r = await fetch(url, { headers: { 'User-Agent': UA, Referer: 'https://www.youtube.com/',
+      ...(acct ? { Cookie: acct.header } : {}) } });
+    if (!r.ok) throw new Error('download HTTP ' + r.status);
+    const buf = Buffer.from(await r.arrayBuffer());
+    if (buf.length < 10000) throw new Error('download too small ' + buf.length);
+    fs.writeFileSync(dest, buf);
+    console.log('downloaded', dest, buf.length);
+    return buf.length;
+  }, 5);
 }
 
 const url = process.env.HF_YT_URL || '';
@@ -230,7 +247,7 @@ try {
   for (let i = 0; i < 4 && !got; i++) {
     try { got = await resolve(m[1]); }
     catch (e) { lastErr = e; console.log('resolve try', i, 'failed', e.message, e.cause?.code || '');
-      await new Promise(r => setTimeout(r, 3000)); }
+      await sleep(4000 * (i + 1)); }
   }
   if (!got) throw lastErr;
   if (got.duration && got.duration > 30 * 60) throw new Error('LINK_TOO_LONG over 30 minutes');
