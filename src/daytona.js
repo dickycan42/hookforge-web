@@ -35,14 +35,19 @@ async function cleanupOrphans() {
       "WHERE j.status IN ('queued','running','finalizing') AND w.sandbox_id IS NOT NULL"))
       .map(r => r.sandbox_id));
     const cutoff = Date.now() - 6 * 60 * 1000;
-    for await (const sb of client().list({ labels: { app: 'hookforge' } })) {
+    let seen = 0, deleted = 0;
+    for await (const sb of client().list()) {
+      if (!String(sb.name || '').startsWith('hookclip-')) continue;
+      seen++;
       if (active.has(sb.id)) continue;
       const created = sb.createdAt ? new Date(sb.createdAt).getTime() : 0;
       if (!created || created < cutoff || active.size === 0) {
         console.log('[daytona] deleting orphan sandbox', sb.id);
         await sb.delete().catch(() => {});
+        deleted++;
       }
     }
+    console.log('[daytona] orphan sweep seen=' + seen + ' deleted=' + deleted + ' active=' + active.size);
   } catch (e) { console.warn('[daytona] orphan cleanup failed:', e.message); }
 }
 
