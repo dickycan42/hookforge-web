@@ -133,12 +133,12 @@ async function pollJob(job) {
         const title = String(c.text || '').trim().split(/\s+/).slice(0, 8).join(' ');
         await db.run(
           `INSERT INTO clips (id, job_id, project_id, user_id, rank, score, reason, hook_line, title,
-             start_s, end_s, duration_s, components, file_path, created_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+             start_s, end_s, duration_s, components, file_path, created_at, file_size)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
           [crypto.randomUUID(), job.id, project.id, job.user_id, c.rank || 0, c.score || 0,
            c.reason || '', firstSentence.slice(0, 200), title, c.start || 0, c.end || 0,
            c.duration || (c.end - c.start) || 0, JSON.stringify(c.components || {}),
-           'blob:' + job.id + ':' + key, new Date().toISOString()]);
+           'blob:' + job.id + ':' + key, new Date().toISOString(), buf.length]);
       }
       await db.run("UPDATE jobs SET status='done', stage='done', finished_at=? WHERE id=?",
         [new Date().toISOString(), job.id]);
