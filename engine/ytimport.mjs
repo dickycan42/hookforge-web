@@ -63,19 +63,62 @@ const CLIENTS = [
     ua: 'com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip' },
 ];
 
+/* YT_COOKIES: raw Cookie header or Netscape export (values never logged). */
+function accountCookies() {
+  const raw = process.env.YT_COOKIES || '';
+  if (!raw.trim()) return null;
+  const pairs = [];
+  if (/\t/.test(raw) || /\n/.test(raw.trim())) {
+    for (let line of raw.split(/\r?\n/)) {
+      line = line.trim();
+      if (!line) continue;
+      if (line.startsWith('#HttpOnly_')) line = line.slice(10);
+      else if (line.startsWith('#')) continue;
+      const f = line.split('\t');
+      if (f.length >= 7 && f[5]) pairs.push([f[5].trim(), f.slice(6).join('\t').trim()]);
+    }
+  } else {
+    for (const part of raw.split(';')) {
+      const i = part.indexOf('=');
+      if (i > 0) pairs.push([part.slice(0, i).trim(), part.slice(i + 1).trim()]);
+    }
+  }
+  const ok = pairs.filter(([n, v]) => n && v && !/[\s;]/.test(n));
+  return ok.length ? { header: ok.map(([n, v]) => n + '=' + v).join('; '), count: ok.length } : null;
+}
+const causeOf = (e) => String(e?.cause?.code || e?.cause?.message || e?.message || e).slice(0, 80);
+
 async function resolve(id) {
-  const page = await fetch('https://www.youtube.com/watch?v=' + id,
-    { headers: { 'User-Agent': UA, 'Accept-Language': 'en-US' } });
+  const log = [];
+  const acct = accountCookies();
+  log.push(acct ? 'cookies:x' + acct.count : 'cookies:none');
+  const attempts = [
+    { name: 'pot-only', pageCookies: null, playerCookies: 'session' },
+    ...(acct ? [{ name: 'pot+acct', pageCookies: acct.header, playerCookies: acct.header }] : []),
+  ];
+  for (const att of attempts) {
+  let page;
+  try {
+    page = await fetch('https://www.youtube.com/watch?v=' + id,
+      { headers: { 'User-Agent': UA, 'Accept-Language': 'en-US',
+        ...(att.pageCookies ? { Cookie: att.pageCookies } : {}) } });
+  } catch (e) { log.push(att.name + ' watch fetch: ' + causeOf(e)); continue; }
   const html = await page.text();
   const vd = (html.match(/"visitorData":"([^"]+)"/) || [])[1];
-  const cookies = (page.headers.getSetCookie ? page.headers.getSetCookie() : [])
+  const sessionCookies = (page.headers.getSetCookie ? page.headers.getSetCookie() : [])
     .map(c => c.split(';')[0]).join('; ');
-  if (!vd) throw new Error('no visitorData');
-  const poToken = await mintPoToken(vd);
+  const cookies = att.playerCookies === 'session' ? sessionCookies : att.playerCookies;
+  if (!vd) { log.push(att.name + ': no visitorData http=' + page.status); continue; }
+  let poToken;
+  try { poToken = await mintPoToken(vd); }
+  catch (e) { log.push(att.name + ' mint: ' + causeOf(e)); continue; }
+  log.push(att.name + ': minted len=' + poToken.length);
   console.log('pot minted', poToken.length);
   for (const c of CLIENTS) {
     const { ua, cn, ...client } = c;
-    const r = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+    let r;
+    try {
+    r = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'User-Agent': ua,
         'X-YouTube-Client-Name': String(cn), 'X-YouTube-Client-Version': c.clientVersion,
@@ -89,6 +132,7 @@ async function resolve(id) {
     const adaptive = (sd.adaptiveFormats || []).filter(f => f.url);
     const muxed = (sd.formats || []).filter(f => f.url);
     console.log(c.clientName, r.status, d.playabilityStatus?.status, 'adaptive', adaptive.length, 'muxed', muxed.length);
+    log.push(`${att.name} ${c.clientName}: ${r.status} ${d.playabilityStatus?.status || ''} adaptive=${adaptive.length} muxed=${muxed.length}`);
     if (d.playabilityStatus?.status !== 'OK') continue;
     const dur = Number(d.videoDetails?.lengthSeconds) || null;
     const vids = adaptive.filter(f => /^video\//.test(f.mimeType || '') && (f.height || 0) <= 720)
@@ -97,15 +141,19 @@ async function resolve(id) {
       .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
     const avc = vids.find(f => /avc1/.test(f.mimeType)) || vids[0];
     const mp4a = auds.find(f => /mp4a/.test(f.mimeType)) || auds[0];
-    if (avc && mp4a) return { url: avc.url, audioUrl: mp4a.url, duration: dur, via: c.clientName, height: avc.height };
+    if (avc && mp4a) return { url: avc.url, audioUrl: mp4a.url, duration: dur, via: att.name + '/' + c.clientName, height: avc.height };
     if (muxed.length) { muxed.sort((a, b) => (b.height || 0) - (a.height || 0));
-      return { url: muxed[0].url, duration: dur, via: c.clientName + '-muxed', height: muxed[0].height }; }
+      return { url: muxed[0].url, duration: dur, via: att.name + '/' + c.clientName + '-muxed', height: muxed[0].height }; }
+    } catch (e) { log.push(`${att.name} ${c.clientName}: ${causeOf(e)}`); }
   }
-  throw new Error('YouTube refused this video (private, age-restricted, or blocked)');
+  }
+  throw new Error('[' + log.join(' | ').slice(0, 280) + '] YouTube refused this video');
 }
 
 async function download(url, dest) {
-  const r = await fetch(url, { headers: { 'User-Agent': UA } });
+  const acct = accountCookies();
+  const r = await fetch(url, { headers: { 'User-Agent': UA, Referer: 'https://www.youtube.com/',
+    ...(acct ? { Cookie: acct.header } : {}) } });
   if (!r.ok) throw new Error('download HTTP ' + r.status);
   const buf = Buffer.from(await r.arrayBuffer());
   fs.writeFileSync(dest, buf);
@@ -118,7 +166,13 @@ const m = url.match(/(?:youtube\.com\/(?:watch\?[^#]*v=|shorts\/|live\/|embed\/)
 if (!m) { writeStatus({ state: 'failed', error: 'LINK_INVALID' }); process.exit(1); }
 try {
   writeStatus({ state: 'running', stage: 'import' });
-  const got = await resolve(m[1]);
+  let got = null, lastErr = null;
+  for (let i = 0; i < 4 && !got; i++) {
+    try { got = await resolve(m[1]); }
+    catch (e) { lastErr = e; console.log('resolve try', i, 'failed', e.message, e.cause?.code || '');
+      await new Promise(r => setTimeout(r, 3000)); }
+  }
+  if (!got) throw lastErr;
   if (got.duration && got.duration > 30 * 60) throw new Error('LINK_TOO_LONG over 30 minutes');
   await download(got.url, path.join(HERE, 'input.mp4'));
   if (got.audioUrl) await download(got.audioUrl, path.join(HERE, 'input-audio.m4a'));
