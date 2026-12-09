@@ -94,15 +94,13 @@ const POT_CLIENTS = [
 ];
 async function viaPot(id, log) {
   const { mintPoToken } = require('./pot');
-  const acct = accountCookies();
   const page = await fetch('https://www.youtube.com/watch?v=' + id, {
-    headers: { 'User-Agent': POT_CLIENTS[0].ua, 'Accept-Language': 'en-US',
-      ...(acct && acct.header ? { Cookie: acct.header } : {}) } });
+    headers: { 'User-Agent': POT_CLIENTS[0].ua, 'Accept-Language': 'en-US' } });
   const html = await page.text();
   const vd = (html.match(/"visitorData":"([^"]+)"/) || [])[1];
   const sessionCookies = (page.headers.getSetCookie ? page.headers.getSetCookie() : [])
     .map(c => c.split(';')[0]).join('; ');
-  const cookies = (acct && acct.header) ? acct.header : sessionCookies;
+  const cookies = sessionCookies; // POT path: no account cookies (they 400 on VISIONOS)
   if (!vd) { log.push('pot: no visitorData'); return null; }
   const poToken = await mintPoToken(vd);
   log.push('pot: minted len=' + poToken.length);
@@ -113,7 +111,7 @@ async function viaPot(id, log) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'User-Agent': ua,
           'X-YouTube-Client-Name': String(cn), 'X-YouTube-Client-Version': c.clientVersion,
-          'X-Goog-Visitor-Id': vd, Cookie: cookies, ...cookieAuthHeaders() },
+          'X-Goog-Visitor-Id': vd, Cookie: cookies },
         body: JSON.stringify({
           context: { client: { ...client, userAgent: ua, hl: 'en', gl: 'US', visitorData: vd } },
           videoId: id,
@@ -179,7 +177,11 @@ async function viaInnertube(id, log) {
       // Cookie header or Netscape export). Datacenter IPs get
       // LOGIN_REQUIRED without a signed-in session; cookies are the
       // documented way through. Never use a main account.
-      const headers = { 'Content-Type': 'application/json', 'User-Agent': ua, ...cookieAuthHeaders() };
+      const acct = accountCookies();
+      const webLike = /^(WEB|MWEB)/.test(c.clientName);
+      const headers = { 'Content-Type': 'application/json', 'User-Agent': ua,
+        ...(acct && acct.header ? { Cookie: acct.header } : {}),
+        ...(webLike ? cookieAuthHeaders() : {}) };
       const r = await fetchJson('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
         method: 'POST',
         headers,
