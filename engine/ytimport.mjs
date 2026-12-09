@@ -81,8 +81,11 @@ async function mintPoToken(contentBinding) {
     let lastAtt = '';
     for (let i = 0; i < 4 && !challenge; i++) {
       if (i) await new Promise(r => setTimeout(r, 4000 * i));
+      const bgHeaders = getHeaders();
+      delete bgHeaders['content-type']; // duplicate case-variant header
+      // makes youtubei parse the JSON body as JSPB protobuf -> 400
       const r = await fetch('https://youtubei.googleapis.com/youtubei/v1/att/get?prettyPrint=false', {
-        method: 'POST', headers: { ...getHeaders(), 'Content-Type': 'application/json' },
+        method: 'POST', headers: { ...bgHeaders, 'Content-Type': 'application/json' },
         body: JSON.stringify({ context: { client: { clientName: 'WEB', clientVersion: '2.20260817.01.00', hl: 'en', gl: 'US' } },
           engagementType: 'ENGAGEMENT_TYPE_UNBOUND' }) });
       const attJson = await r.json().catch(() => ({}));
