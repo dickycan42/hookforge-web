@@ -25,7 +25,24 @@ function client() {
   return new Daytona({ apiKey: process.env.DAYTONA_API_KEY });
 }
 
+/* Orphaned sandboxes (failed boots, parallel tests) eat the Tier 1
+ * 10GiB memory cap and block every new job. Sweep ours older than the
+ * 20-minute job timeout before creating a new one. */
+async function cleanupOrphans() {
+  try {
+    const cutoff = Date.now() - 15 * 60 * 1000;
+    for await (const sb of client().list({ labels: { app: 'hookforge' } })) {
+      const created = sb.createdAt ? new Date(sb.createdAt).getTime() : 0;
+      if (created && created < cutoff) {
+        console.log('[daytona] deleting orphan sandbox', sb.id);
+        await sb.delete().catch(() => {});
+      }
+    }
+  } catch (e) { console.warn('[daytona] orphan cleanup failed:', e.message); }
+}
+
 async function startJob(job, project) {
+  await cleanupOrphans();
   const token = crypto.randomBytes(32).toString('hex');
   const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
   await db.run('DELETE FROM job_worker WHERE job_id = ?', [job.id]);
