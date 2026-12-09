@@ -82,7 +82,9 @@ async function mintPoToken(contentBinding) {
       method: 'POST', headers: { ...getHeaders(), 'Content-Type': 'application/json' },
       body: JSON.stringify({ context: { client: { clientName: 'WEB', clientVersion: '2.20260817.01.00' } },
         engagementType: 'ENGAGEMENT_TYPE_UNBOUND' }) });
-    challenge = (await r.json()).bgChallenge;
+    const attJson = await r.json().catch(() => ({}));
+    challenge = attJson.bgChallenge;
+    if (!challenge) throw new Error('att/get http=' + r.status + ' keys=' + Object.keys(attJson).join(','));
   }
   const { program, globalName } = challenge;
   const iurl = challenge.interpreterUrl.privateDoNotAccessOrElseTrustedResourceUrlWrappedValue;
