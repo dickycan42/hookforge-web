@@ -101,7 +101,7 @@ function fmtSize(bytes) {
 function friendlyError(lang, raw) {
   const s = String(raw || '');
   if (/TIMEOUT|too long/i.test(s)) return t(lang, 'fail_timeout');
-  if (/LINK_|link|youtube/i.test(s)) return t(lang, 'fail_link');
+  if (/LINK_|link|youtube/i.test(s)) { const d = (s.match(/\[([^\]]+)\]/) || [])[1]; return t(lang, 'fail_link') + (d ? ' [' + d + ']' : ''); }
   if (/engine|worker|sandbox|render/i.test(s)) return t(lang, 'fail_engine');
   return t(lang, 'fail_generic');
 }
