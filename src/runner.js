@@ -33,7 +33,14 @@ async function enqueue(jobId) {
     const project = await db.get('SELECT * FROM projects WHERE id = ?', [job.project_id]);
     if (!project) return;
     if (project.source_type === 'link') {
-      return failJob(job, project, 'Link import is not available yet — please upload the video file instead. Your quota was refunded in full.');
+      try {
+        const ytimport = require('./ytimport');
+        await ytimport.startOrContinue(job, project, 40000);
+      } catch (e) {
+        console.error('[runner] link import failed', e.message, (e.log||[]).join(' | '));
+        return failJob(job, project, String(e.message || e).slice(0, 400));
+      }
+      return;
     }
     if (!process.env.DAYTONA_API_KEY) {
       return failJob(job, project, 'Clip rendering is not available yet on this deployment — the render engine is still being set up. Your quota was refunded in full.');

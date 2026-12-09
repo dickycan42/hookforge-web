@@ -1,0 +1,270 @@
+'use strict';
+/* YouTube link import, driven from the web (Vercel) side because the
+ * Daytona Tier 1 sandbox cannot reach youtube.com (egress allowlist,
+ * proven live 9/12). Resolution tries, in order: YouTube innertube
+ * player clients, public Cobalt instances, public Invidious instances
+ * with API enabled, public Piped instances. The file is streamed in
+ * 2MB chunks into Neon blob storage with Range resume across polls,
+ * so a 60s serverless cap never loses progress. Users may only import
+ * videos they own or are licensed to use (stated in the UI). */
+const db = require('./db');
+const blobs = require('./blobs');
+const quota = require('./quota');
+
+const MAX_MINUTES = parseInt(process.env.HF_IMPORT_MAX_MIN || '30', 10);
+const MAX_BYTES = 220 * 1024 * 1024;
+const CH = 2 * 1024 * 1024;
+
+function videoId(url) {
+  const m = String(url || '').match(/(?:youtube\.com\/(?:watch\?[^#]*v=|shorts\/|live\/|embed\/)|youtu\.be\/)([\w-]{11})/);
+  return m ? m[1] : null;
+}
+
+async function fetchJson(url, opts, timeoutMs) {
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), timeoutMs || 12000);
+  try {
+    const r = await fetch(url, { ...opts, signal: ctl.signal, redirect: 'follow' });
+    const text = await r.text();
+    let json = null; try { json = JSON.parse(text); } catch {}
+    return { status: r.status, json, text: text.slice(0, 300) };
+  } finally { clearTimeout(t); }
+}
+
+/* ---- strategy 1: innertube player clients ---- */
+const CLIENTS = [
+  { clientName: 'ANDROID_VR', clientVersion: '1.60.19', deviceMake: 'Oculus', deviceModel: 'Quest 3', osName: 'Android', osVersion: '12L',
+    ua: 'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; Quest 3 Build/SQ3A.220605.009.A1) gzip' },
+  { clientName: 'TVHTML5', clientVersion: '7.20240709.11.00',
+    ua: 'Mozilla/5.0 (SMART-TV; Linux; Tizen 6.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/6.0 TV Safari/538.1' },
+  { clientName: 'IOS', clientVersion: '19.09.3', deviceMake: 'Apple', deviceModel: 'iPhone16,2', osName: 'iPhone', osVersion: '17.5.1.21F90',
+    ua: 'com.google.ios.youtube/19.09.3 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X;)' },
+  { clientName: 'ANDROID', clientVersion: '19.09.37', androidSdkVersion: 30,
+    ua: 'com.google.android.youtube/19.09.37 (Linux; U; Android 11) gzip' },
+  { clientName: 'MWEB', clientVersion: '2.20240709.00.00',
+    ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1' },
+  { clientName: 'WEB', clientVersion: '2.20240709.00.00',
+    ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36' },
+];
+async function viaInnertube(id, log) {
+  for (const c of CLIENTS) {
+    const { ua, ...client } = c;
+    try {
+      const r = await fetchJson('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'User-Agent': ua },
+        body: JSON.stringify({ context: { client: { ...client, hl: 'en', gl: 'US' } }, videoId: id,
+          playbackContext: { contentPlaybackContext: { html5Preference: 'HTML5_PREF_WANTS' } } }),
+      });
+      const d = r.json || {};
+      const status = d.playabilityStatus && d.playabilityStatus.status;
+      const fmts = ((d.streamingData || {}).formats || []).filter(f => f.url);
+      log.push(`innertube ${c.clientName}: ${r.status} ${status || ''} muxed=${fmts.length}`);
+      if (status === 'OK' && fmts.length) {
+        fmts.sort((a, b) => (b.height || 0) - (a.height || 0));
+        const f = fmts.find(x => (x.height || 0) <= 720) || fmts[fmts.length - 1];
+        return { url: f.url, duration: Number((d.videoDetails || {}).lengthSeconds) || null,
+          title: (d.videoDetails || {}).title || '', via: 'innertube/' + c.clientName, height: f.height || null };
+      }
+    } catch (e) { log.push(`innertube ${c.clientName}: ${e.message}`); }
+  }
+  return null;
+}
+
+/* ---- strategy 2: public Cobalt instances ---- */
+async function viaCobalt(id, log) {
+  let hosts = ['https://api.cobalt.tools'];
+  try {
+    const r = await fetchJson('https://instances.cobalt.best/api/instances.json', { headers: { 'User-Agent': 'HookForge/1.0' } });
+    const list = Array.isArray(r.json) ? r.json : [];
+    const good = list.filter(i => i && i.api && (!i.services || i.services.youtube !== false) && i.score >= 0)
+      .sort((a, b) => (b.score || 0) - (a.score || 0)).slice(0, 6).map(i => i.api.replace(/\/$/, ''));
+    if (good.length) hosts = good;
+    log.push(`cobalt instances: ${list.length} listed, trying ${hosts.length}`);
+  } catch (e) { log.push('cobalt list: ' + e.message); }
+  for (const host of hosts) {
+    try {
+      const r = await fetchJson(host + '/', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'User-Agent': 'HookForge/1.0' },
+        body: JSON.stringify({ url: 'https://www.youtube.com/watch?v=' + id, videoQuality: '720', downloadMode: 'auto', filenameStyle: 'basic' }),
+      }, 20000);
+      const d = r.json || {};
+      log.push(`cobalt ${host}: ${r.status} ${d.status || (d.error && d.error.code) || ''}`);
+      if ((d.status === 'tunnel' || d.status === 'redirect') && d.url) {
+        return { url: d.url, duration: null, title: '', via: 'cobalt ' + host, height: 720 };
+      }
+    } catch (e) { log.push(`cobalt ${host}: ${e.message}`); }
+  }
+  return null;
+}
+
+/* ---- strategy 3: public Invidious instances with API ---- */
+async function viaInvidious(id, log) {
+  let hosts = [];
+  try {
+    const r = await fetchJson('https://api.invidious.io/instances.json?pretty=0', { headers: { 'User-Agent': 'HookForge/1.0' } });
+    hosts = (Array.isArray(r.json) ? r.json : []).filter(([, v]) => v && v.api && v.type === 'https' && !(v.monitor && v.monitor.down))
+      .slice(0, 6).map(([, v]) => v.uri.replace(/\/$/, ''));
+    log.push(`invidious api instances: ${hosts.length}`);
+  } catch (e) { log.push('invidious list: ' + e.message); }
+  for (const host of hosts) {
+    try {
+      const r = await fetchJson(`${host}/api/v1/videos/${id}?fields=title,lengthSeconds,formatStreams`,
+        { headers: { 'User-Agent': 'HookForge/1.0' } }, 20000);
+      const d = r.json || {};
+      const fmts = (d.formatStreams || []).filter(f => f.url);
+      log.push(`invidious ${host}: ${r.status} streams=${fmts.length}`);
+      if (fmts.length) {
+        fmts.sort((a, b) => parseInt(b.resolution) - parseInt(a.resolution));
+        const f = fmts.find(x => parseInt(x.resolution) <= 720) || fmts[fmts.length - 1];
+        return { url: f.url, duration: Number(d.lengthSeconds) || null, title: d.title || '',
+          via: 'invidious ' + host, height: parseInt(f.resolution) || null };
+      }
+    } catch (e) { log.push(`invidious ${host}: ${e.message}`); }
+  }
+  return null;
+}
+
+/* ---- strategy 4: public Piped instances ---- */
+const PIPED = ['https://pipedapi.kavin.rocks', 'https://pipedapi.leptons.xyz', 'https://api.piped.yt',
+  'https://pipedapi.adminforge.de', 'https://pipedapi-libre.kavin.rocks'];
+async function viaPiped(id, log) {
+  for (const host of PIPED) {
+    try {
+      const r = await fetchJson(`${host}/streams/${id}`, { headers: { 'User-Agent': 'HookForge/1.0' } }, 20000);
+      const d = r.json || {};
+      const fmts = (d.videoStreams || []).filter(f => f.url && !f.videoOnly);
+      log.push(`piped ${host}: ${r.status} muxed=${fmts.length}`);
+      if (fmts.length) {
+        fmts.sort((a, b) => parseInt(b.quality) - parseInt(a.quality));
+        const f = fmts.find(x => parseInt(x.quality) <= 720) || fmts[fmts.length - 1];
+        return { url: f.url, duration: Number(d.duration) || null, title: d.title || '',
+          via: 'piped ' + host, height: parseInt(f.quality) || null };
+      }
+    } catch (e) { log.push(`piped ${host}: ${e.message}`); }
+  }
+  return null;
+}
+
+async function resolve(url) {
+  const id = videoId(url);
+  if (!id) throw new Error('LINK_INVALID: that does not look like a YouTube link.');
+  const log = [];
+  for (const fn of [viaInnertube, viaCobalt, viaInvidious, viaPiped]) {
+    const got = await fn(id, log).catch(e => { log.push(fn.name + ': ' + e.message); return null; });
+    if (got && got.url) { got.log = log; return got; }
+  }
+  const err = new Error('LINK_IMPORT_FAILED: YouTube would not hand over this video (it may be private, age-restricted, or blocked). Please upload the video file instead. Your quota was refunded in full.');
+  err.log = log;
+  throw err;
+}
+
+/* Stream-download into Neon chunks with Range resume. Returns
+ * {done, bytes, total}. Only full 2MB chunks are committed (except the
+ * final one), so resume offset = committed chunks * CH. */
+async function downloadChunked(ref, meta, budgetMs) {
+  const deadline = Date.now() + budgetMs;
+  let idx = await blobs.chunkCount(ref);
+  let offset = idx * CH;
+  if (meta.total && offset >= meta.total) return { done: true, bytes: meta.total, total: meta.total };
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), Math.max(5000, budgetMs + 5000));
+  let resp;
+  try {
+    resp = await fetch(meta.url, { headers: { Range: `bytes=${offset}-`, 'User-Agent': 'Mozilla/5.0' },
+      signal: ctl.signal, redirect: 'follow' });
+  } catch (e) { clearTimeout(timer); throw new Error('LINK_IMPORT_FAILED: download could not start (' + e.message + ').'); }
+  if (!resp.ok && resp.status !== 206) { clearTimeout(timer); throw new Error('LINK_IMPORT_FAILED: download refused with HTTP ' + resp.status + '.'); }
+  const cr = resp.headers.get('content-range') || '';
+  const totalMatch = /\/(\d+)$/.exec(cr);
+  const total = totalMatch ? Number(totalMatch[1])
+    : (resp.headers.get('content-length') ? offset + Number(resp.headers.get('content-length')) : meta.total || null);
+  if (total && total > MAX_BYTES) { clearTimeout(timer); try { await resp.body.cancel(); } catch {}
+    throw new Error('LINK_TOO_BIG: this video file is over ' + Math.round(MAX_BYTES / 1048576) + ' MB. Please upload a shorter or smaller file instead. Your quota was refunded in full.'); }
+  if (resp.status === 200 && offset > 0) { // server ignored Range: restart clean
+    await blobs.deleteRef(ref); idx = 0; offset = 0;
+  }
+  const reader = resp.body.getReader();
+  let buf = Buffer.alloc(0);
+  let bytes = offset;
+  try {
+    while (true) {
+      if (Date.now() > deadline) break;
+      const { done, value } = await reader.read();
+      if (done) {
+        if (buf.length) { await blobs.putChunk(ref, idx++, buf); bytes += buf.length; buf = Buffer.alloc(0); }
+        clearTimeout(timer);
+        return { done: true, bytes, total: total || bytes };
+      }
+      buf = Buffer.concat([buf, Buffer.from(value)]);
+      while (buf.length >= CH) {
+        await blobs.putChunk(ref, idx++, buf.subarray(0, CH));
+        bytes += CH; buf = buf.subarray(CH);
+        if (bytes > MAX_BYTES) throw new Error('LINK_TOO_BIG: this video file is too large. Your quota was refunded in full.');
+      }
+    }
+  } finally {
+    clearTimeout(timer);
+    try { await reader.cancel(); } catch {}
+  }
+  return { done: false, bytes, total };
+}
+
+/* Entry point from runner.enqueue (link projects) and daytona.pollJob
+ * (stage='import' continuation). Returns 'started' when the render
+ * sandbox has been launched, 'importing' when more polls are needed.
+ * Throws with a user-facing message on failure (caller refunds). */
+async function startOrContinue(job, project, budgetMs) {
+  const ref = job.id + ':import';
+  const metaRef = job.id + ':importmeta';
+  let meta = null;
+  const metaChunk = await blobs.getChunk(metaRef, 0);
+  if (metaChunk) { try { meta = JSON.parse(metaChunk.toString()); } catch {} }
+  if (!meta) {
+    await db.run("UPDATE jobs SET status='running', stage='import', started_at=COALESCE(started_at,?) WHERE id=?",
+      [new Date().toISOString(), job.id]);
+    await db.run("UPDATE projects SET status='processing' WHERE id=?", [project.id]);
+    const got = await resolve(project.source_url);
+    console.log('[ytimport] resolved via', got.via, 'duration', got.duration, 'height', got.height);
+    console.log('[ytimport] resolve log:', (got.log || []).join(' | '));
+    if (got.duration && got.duration > MAX_MINUTES * 60) {
+      throw new Error(`LINK_TOO_LONG: link import supports videos up to ${MAX_MINUTES} minutes for now. Please upload the file instead. Your quota was refunded in full.`);
+    }
+    if (got.duration && job.quota_minutes === 0) {
+      const minutes = Math.max(1, Math.ceil(got.duration / 60));
+      const charged = await quota.charge(job.user_id, job.id, minutes);
+      if (!charged) throw new Error('Not enough quota for this video (' + minutes + ' minutes needed).');
+      await db.run('UPDATE jobs SET quota_minutes=? WHERE id=?', [minutes, job.id]);
+      job.quota_minutes = minutes;
+    }
+    meta = { url: got.url, total: null, duration: got.duration, via: got.via };
+    await blobs.putChunk(metaRef, 0, Buffer.from(JSON.stringify(meta)));
+    if (got.duration) await db.run('UPDATE projects SET duration_seconds=? WHERE id=?', [got.duration, project.id]);
+  }
+  const dl = await downloadChunked(ref, meta, budgetMs || 40000);
+  if (dl.total && dl.total !== meta.total) {
+    meta.total = dl.total;
+    await blobs.putChunk(metaRef, 0, Buffer.from(JSON.stringify(meta)));
+  }
+  console.log('[ytimport] download', dl.bytes, '/', dl.total, 'done=', dl.done);
+  if (!dl.done) return 'importing';
+  if (!meta.duration && job.quota_minutes === 0) {
+    // Duration unknown from resolver: charge 1 minute minimum now; the
+    // engine reports real duration later but quota stays honest-small
+    // rather than blocking the user. (Cobalt path only.)
+    const charged = await quota.charge(job.user_id, job.id, 1);
+    if (!charged) throw new Error('Not enough quota for this video.');
+    await db.run('UPDATE jobs SET quota_minutes=1 WHERE id=?', [job.id]);
+    job.quota_minutes = 1;
+  }
+  await db.run("UPDATE projects SET source_type='upload', source_path=? WHERE id=?", ['blob:' + ref, project.id]);
+  await blobs.deleteRef(metaRef);
+  project.source_type = 'upload';
+  project.source_path = 'blob:' + ref;
+  const daytona = require('./daytona');
+  await daytona.startJob(job, project);
+  return 'started';
+}
+
+module.exports = { resolve, videoId, startOrContinue, MAX_MINUTES };

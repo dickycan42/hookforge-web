@@ -96,6 +96,18 @@ async function pollJob(job) {
     await deleteSandboxForJob(job.id);
     return;
   }
+  if (job.stage === 'import') {
+    const project2 = await db.get('SELECT * FROM projects WHERE id = ?', [job.project_id]);
+    try {
+      const ytimport = require('./ytimport');
+      await ytimport.startOrContinue(job, project2, 40000);
+    } catch (e) {
+      console.error('[daytona] link import continue failed', e.message);
+      const runner = require('./runner');
+      await runner.failJob(job, project2, String(e.message || e).slice(0, 400));
+    }
+    return;
+  }
   if (!process.env.DAYTONA_API_KEY) return;
   const row = await db.get('SELECT sandbox_id FROM job_worker WHERE job_id = ?', [job.id]);
   if (!row || !row.sandbox_id) return;

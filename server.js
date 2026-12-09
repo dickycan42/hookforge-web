@@ -101,7 +101,7 @@ function fmtSize(bytes) {
 function friendlyError(lang, raw) {
   const s = String(raw || '');
   if (/TIMEOUT|too long/i.test(s)) return t(lang, 'fail_timeout');
-  if (/link|youtube/i.test(s)) return t(lang, 'fail_link');
+  if (/LINK_|link|youtube/i.test(s)) return t(lang, 'fail_link');
   if (/engine|worker|sandbox|render/i.test(s)) return t(lang, 'fail_engine');
   return t(lang, 'fail_generic');
 }
@@ -250,6 +250,7 @@ function newProjectPage(ctx, error) {
       <label>${L('f_title')}<input type="text" name="title" required maxlength="120"></label>
       <label>${L('f_url')}<input type="url" name="source_url" required placeholder="https://www.youtube.com/watch?v=…"></label>
       ${projectOptions(ctx)}
+      <p class="muted">${L('link_note')}</p>
       <button class="btn" type="submit">${L('new_submit')}</button>
     </form>
     <p class="muted">${L('new_note')}</p>
@@ -304,7 +305,7 @@ function projectOptions(ctx) {
     </select></label>`;
 }
 
-const STAGES = ['queued', 'ingest', 'transcribe', 'score', 'render', 'finalize', 'done'];
+const STAGES = ['queued', 'import', 'ingest', 'transcribe', 'score', 'render', 'finalize', 'done'];
 
 async function projectPage(ctx, project, flashError) {
   const { lang, user } = ctx;
