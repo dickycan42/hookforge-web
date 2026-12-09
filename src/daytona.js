@@ -30,10 +30,15 @@ function client() {
  * 20-minute job timeout before creating a new one. */
 async function cleanupOrphans() {
   try {
+    const active = new Set((await db.all(
+      "SELECT w.sandbox_id FROM job_worker w JOIN jobs j ON j.id = w.job_id " +
+      "WHERE j.status IN ('queued','running','finalizing') AND w.sandbox_id IS NOT NULL"))
+      .map(r => r.sandbox_id));
     const cutoff = Date.now() - 6 * 60 * 1000;
     for await (const sb of client().list({ labels: { app: 'hookforge' } })) {
+      if (active.has(sb.id)) continue;
       const created = sb.createdAt ? new Date(sb.createdAt).getTime() : 0;
-      if (created && created < cutoff) {
+      if (!created || created < cutoff || active.size === 0) {
         console.log('[daytona] deleting orphan sandbox', sb.id);
         await sb.delete().catch(() => {});
       }
