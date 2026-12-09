@@ -11,9 +11,9 @@ let domReady = false;
 
 const UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15';
 
-function ensureDom() {
+async function ensureDom() {
   if (domReady) return;
-  const { JSDOM } = require('jsdom');
+  const { JSDOM } = await import('jsdom');
   const dom = new JSDOM('<!DOCTYPE html><html lang="en"><head><title></title></head><body></body></html>', {
     url: 'https://www.youtube.com/',
     referrer: 'https://www.youtube.com/',
@@ -32,7 +32,7 @@ function ensureDom() {
 }
 
 async function buildMinter() {
-  ensureDom();
+  await ensureDom();
   const { BotGuardClient } = await import('bgutils-js/botguard');
   const { WebPoMinter } = await import('bgutils-js/webpo');
   const { buildURL, getHeaders, parseLooseJSON } = await import('bgutils-js/utils');
