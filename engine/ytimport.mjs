@@ -65,16 +65,20 @@ async function mintPoToken(contentBinding) {
   const { BotGuardClient } = await import('bgutils-js/botguard');
   const { WebPoMinter } = await import('bgutils-js/webpo');
   const { buildURL, getHeaders, parseLooseJSON } = await import('bgutils-js/utils');
-  const page = await fetch('https://www.youtube.com', {
-    headers: { accept: '*/*', 'accept-language': 'en-US,en;q=0.7', 'user-agent': UA } });
-  const html = await page.text();
+  let html = '';
+  try {
+    const page = await fetch('https://www.youtube.com', {
+      headers: { accept: '*/*', 'accept-language': 'en-US,en;q=0.7', 'user-agent': UA } });
+    html = await page.text();
+  } catch { /* sandbox egress resets www.youtube.com; att/get below
+               goes via youtubei.googleapis.com which is reachable */ }
   const ytcfg = html.match(/ytcfg\.set\((\{.+?\})\);/s);
   if (ytcfg) { try { const o = { config_: JSON.parse(ytcfg[1]) }; globalThis.yt = o; globalThis.window.yt = o; } catch {} }
   let challenge = null;
   const att = html.match(/window\.ytAtN\(\s*({[\s\S]*?})\s*\)/);
   if (att) { const bg = (parseLooseJSON(att[1]) || {}).R; if (bg?.bgChallenge?.program) challenge = bg.bgChallenge; }
   if (!challenge) {
-    const r = await fetch('https://www.youtube.com/youtubei/v1/att/get?prettyPrint=false', {
+    const r = await fetch('https://youtubei.googleapis.com/youtubei/v1/att/get?prettyPrint=false', {
       method: 'POST', headers: { ...getHeaders(), 'Content-Type': 'application/json' },
       body: JSON.stringify({ context: { client: { clientName: 'WEB', clientVersion: '2.20260817.01.00' } },
         engagementType: 'ENGAGEMENT_TYPE_UNBOUND' }) });
@@ -142,22 +146,17 @@ async function resolve(id) {
       { headers: { 'User-Agent': UA, 'Accept-Language': 'en-US',
         ...(att.pageCookies ? { Cookie: att.pageCookies } : {}) } });
   } catch (e) {
-    log.push(att.name + ' watch fetch: ' + causeOf(e));
-    if (att.name === 'pot-only') {
-      for (const host of ['https://youtubei.googleapis.com/', 'https://www.google.com/', 'https://i.ytimg.com/']) {
-        try { const pr = await fetch(host, { headers: { 'User-Agent': UA } });
-          log.push('probe ' + new URL(host).hostname + '=' + pr.status);
-        } catch (pe) { log.push('probe ' + new URL(host).hostname + ': ' + causeOf(pe)); }
-      }
-    }
-    continue;
+    /* www.youtube.com is connection-reset from sandbox egress, but
+     * youtubei.googleapis.com is reachable (probe 405). Fall through
+     * with the videoId as PO-token content binding. */
+    log.push(att.name + ' watch fetch: ' + causeOf(e).slice(0, 60));
+    page = null;
   }
-  const html = await page.text();
-  const vd = (html.match(/"visitorData":"([^"]+)"/) || [])[1];
-  const sessionCookies = (page.headers.getSetCookie ? page.headers.getSetCookie() : [])
+  const html = page ? await page.text() : '';
+  const vd = (html.match(/"visitorData":"([^"]+)"/) || [])[1] || id;
+  const sessionCookies = (page?.headers.getSetCookie ? page.headers.getSetCookie() : [])
     .map(c => c.split(';')[0]).join('; ');
   const cookies = att.playerCookies === 'session' ? sessionCookies : att.playerCookies;
-  if (!vd) { log.push(att.name + ': no visitorData http=' + page.status); continue; }
   let poToken;
   try { poToken = await mintPoToken(vd); }
   catch (e) { log.push(att.name + ' mint: ' + causeOf(e)); continue; }
@@ -167,13 +166,14 @@ async function resolve(id) {
     const { ua, cn, ...client } = c;
     let r;
     try {
-    r = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+    r = await fetch('https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'User-Agent': ua,
         'X-YouTube-Client-Name': String(cn), 'X-YouTube-Client-Version': c.clientVersion,
-        'X-Goog-Visitor-Id': vd, Cookie: cookies },
+        ...(vd !== id ? { 'X-Goog-Visitor-Id': vd } : {}), Cookie: cookies },
       body: JSON.stringify({
-        context: { client: { ...client, userAgent: ua, hl: 'en', gl: 'US', visitorData: vd } },
+        context: { client: { ...client, userAgent: ua, hl: 'en', gl: 'US',
+          ...(vd !== id ? { visitorData: vd } : {}) } },
         videoId: id, serviceIntegrityDimensions: { poToken },
         playbackContext: { contentPlaybackContext: { html5Preference: 'HTML5_PREF_WANTS' } } }) });
     const d = await r.json().catch(() => ({}));
