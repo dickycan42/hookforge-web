@@ -11,6 +11,8 @@ const { resolveLang, t } = require('./src/i18n');
 const { esc, layout, scoreBadge, statusText } = require('./src/views');
 const { parseMultipart } = require('./src/multipart');
 const runner = require('./src/runner');
+const blobs = require('./src/blobs');
+const daytona = require('./src/daytona');
 const { analyzeHook } = require('./src/hookscore');
 
 const PORT = parseInt(process.env.PORT || '3100', 10);
@@ -46,6 +48,15 @@ function readUrlencoded(req) {
     let size = 0;
     req.on('data', (c) => { size += c.length; if (size > 2 * 1024 * 1024) { reject(new Error('too large')); req.destroy(); } else chunks.push(c); });
     req.on('end', () => resolve(Object.fromEntries(new URLSearchParams(Buffer.concat(chunks).toString('utf8')))));
+    req.on('error', reject);
+  });
+}
+
+function readRaw(req, maxBytes) {
+  return new Promise((resolve, reject) => {
+    const chunks = []; let size = 0;
+    req.on('data', (c) => { size += c.length; if (size > maxBytes) { reject(new Error('too large')); req.destroy(); } else chunks.push(c); });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
     req.on('error', reject);
   });
 }
@@ -206,7 +217,7 @@ function newProjectPage(ctx, error) {
     <h1>${L('new_title')}</h1>
     ${error ? `<p class="error">${esc(error)}</p>` : ''}
     <h3>${L('new_upload_tab')}</h3>
-    <form method="post" action="/projects/new" enctype="multipart/form-data">
+    <form id="uploadForm" method="post" action="/projects/new" enctype="multipart/form-data">
       <input type="hidden" name="_csrf" value="${ctx.csrf}">
       <label>${L('f_title')}<input type="text" name="title" required maxlength="120"></label>
       <label>${L('f_file')}<input type="file" name="video" accept="video/mp4,video/quicktime,video/webm,.mp4,.mov,.webm" required></label>
@@ -222,6 +233,41 @@ function newProjectPage(ctx, error) {
       <button class="btn" type="submit">${L('new_submit')}</button>
     </form>
     <p class="muted">${L('new_note')}</p>
+    <script>
+    document.getElementById('uploadForm').addEventListener('submit', async (e) => {
+      const fileInput = e.target.querySelector('input[type=file]');
+      const file = fileInput.files[0];
+      if (!file) return;
+      e.preventDefault();
+      const btn = e.target.querySelector('button'); btn.disabled = true;
+      try {
+        const duration = await new Promise((resolve) => {
+          const v = document.createElement('video');
+          v.preload = 'metadata';
+          v.onloadedmetadata = () => { URL.revokeObjectURL(v.src); resolve(isFinite(v.duration) ? v.duration : 0); };
+          v.onerror = () => resolve(0);
+          v.src = URL.createObjectURL(file);
+        });
+        const uploadId = (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()));
+        const CH = 2 * 1024 * 1024;
+        const n = Math.ceil(file.size / CH);
+        for (let i = 0; i < n; i++) {
+          btn.textContent = Math.round(i / n * 100) + '%';
+          const r = await fetch('/api/upload/chunk?upload=' + uploadId + '&idx=' + i, {
+            method: 'POST', headers: { 'x-csrf': '${ctx.csrf}' },
+            body: file.slice(i * CH, (i + 1) * CH) });
+          if (!r.ok) throw new Error('upload failed');
+        }
+        const fd = new FormData(e.target);
+        fd.delete('video');
+        fd.set('upload_id', uploadId);
+        fd.set('filename', file.name);
+        fd.set('duration_seconds', String(duration || 0));
+        const r = await fetch('/projects/new', { method: 'POST', body: new URLSearchParams(fd) });
+        if (r.redirected) location.href = r.url; else location.reload();
+      } catch (err) { btn.disabled = false; alert(String(err)); }
+    });
+    </script>
   </section>`;
   return layout({ ...ctx, title: L('new_title'), body });
 }
@@ -374,6 +420,76 @@ async function handle(req, res) {
   const redirect = (to) => { res.writeHead(303, { Location: to }); res.end(); };
   const checkCsrf = (fields) => user && fields._csrf && fields._csrf === ctx.csrf;
 
+
+  /* Daytona worker callbacks (job-token auth, no session) */
+  if (pathname.startsWith('/api/worker/')) {
+    const jobId = url.searchParams.get('job') || '';
+    if (!await daytona.verifyToken(jobId, req.headers['x-job-token'])) {
+      res.writeHead(403, { 'Content-Type': 'application/json' }); return res.end('{"error":"bad token"}');
+    }
+    const job = await db.get('SELECT * FROM jobs WHERE id = ?', [jobId]);
+    if (!job) { res.writeHead(404); return res.end('{}'); }
+    const project = await db.get('SELECT * FROM projects WHERE id = ?', [job.project_id]);
+    const json = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
+    if (req.method === 'GET' && pathname === '/api/worker/input') {
+      const idx = parseInt(url.searchParams.get('idx') || '0', 10);
+      const ref = String(project.source_path || '').replace(/^blob:/, '');
+      const chunk = await blobs.getChunk(ref, idx);
+      if (!chunk) { res.writeHead(404); return res.end(); }
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': chunk.length });
+      return res.end(chunk);
+    }
+    if (req.method === 'POST' && pathname === '/api/worker/clip-chunk') {
+      const clip = String(url.searchParams.get('clip') || '').replace(/[^\w-]/g, '');
+      const idx = parseInt(url.searchParams.get('idx') || '0', 10);
+      const buf = await readRaw(req, 3 * 1024 * 1024);
+      await blobs.putChunk(jobId + ':' + clip, idx, buf);
+      return json(200, { ok: true });
+    }
+    if (req.method === 'POST' && pathname === '/api/worker/stage') {
+      const fields = JSON.parse((await readRaw(req, 65536)).toString('utf8') || '{}');
+      if (['ingest','transcribe','score','render'].includes(fields.stage)) {
+        await db.run('UPDATE jobs SET stage=? WHERE id=?', [fields.stage, jobId]);
+      }
+      return json(200, { ok: true });
+    }
+    if (req.method === 'POST' && pathname === '/api/worker/fail') {
+      const fields = JSON.parse((await readRaw(req, 65536)).toString('utf8') || '{}');
+      if (job.status !== 'done' && job.status !== 'failed') {
+        await runner.failJob(job, project, String(fields.error || 'Processing failed in the clip engine.').slice(0, 500));
+      }
+      await daytona.deleteSandboxForJob(jobId);
+      return json(200, { ok: true });
+    }
+    if (req.method === 'POST' && pathname === '/api/worker/done') {
+      const fields = JSON.parse((await readRaw(req, 1048576)).toString('utf8') || '{}');
+      const clips = Array.isArray(fields.clips) ? fields.clips : [];
+      if (!clips.length) return json(400, { error: 'no clips' });
+      if (job.status !== 'done') {
+        for (const c of clips) {
+          const firstSentence = String(c.text || '').split(/(?<=[.!?])\s/)[0] || '';
+          const title = String(c.text || '').trim().split(/\s+/).slice(0, 8).join(' ');
+          await db.run(
+            `INSERT INTO clips (id, job_id, project_id, user_id, rank, score, reason, hook_line, title,
+               start_s, end_s, duration_s, components, file_path, created_at)
+             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+            [crypto.randomUUID(), jobId, project.id, job.user_id, c.rank || 0, c.score || 0,
+             c.reason || '', firstSentence.slice(0, 200), title, c.start || 0, c.end || 0,
+             c.duration || (c.end - c.start) || 0, JSON.stringify(c.components || {}),
+             'blob:' + jobId + ':' + String(c.key).replace(/[^\w-]/g, ''), new Date().toISOString()]);
+        }
+        await db.run("UPDATE jobs SET status='done', stage='done', finished_at=? WHERE id=?",
+          [new Date().toISOString(), jobId]);
+        await db.run("UPDATE projects SET status='done' WHERE id=?", [project.id]);
+        // Input chunks no longer needed once clips exist.
+        await blobs.deleteRef(String(project.source_path || '').replace(/^blob:/, ''));
+      }
+      await daytona.deleteSandboxForJob(jobId);
+      return json(200, { ok: true });
+    }
+    res.writeHead(404); return res.end('{}');
+  }
+
   /* public */
   if (req.method === 'GET' && (pathname === '/' || pathname === '/id')) return sendHtml(landingPage(ctx));
   if (req.method === 'GET' && pathname === '/pricing') return sendHtml(layout({ ...ctx, title: t(lang, 'pricing_title'), body: pricingSection(ctx) }));
@@ -445,6 +561,16 @@ async function handle(req, res) {
     return sendHtml(await hooksPage(ctx, { text, ...result }));
   }
 
+  if (req.method === 'POST' && pathname === '/api/upload/chunk') {
+    if (req.headers['x-csrf'] !== ctx.csrf) { res.writeHead(403); return res.end('csrf'); }
+    const uploadId = String(url.searchParams.get('upload') || '').replace(/[^\w-]/g, '');
+    const idx = parseInt(url.searchParams.get('idx') || '-1', 10);
+    if (!uploadId || idx < 0 || idx > 200) { res.writeHead(400); return res.end('bad chunk'); }
+    const buf = await readRaw(req, 3 * 1024 * 1024);
+    await blobs.putChunk(user.id + ':' + uploadId, idx, buf);
+    res.writeHead(200, { 'Content-Type': 'application/json' }); return res.end('{"ok":true}');
+  }
+
   if (req.method === 'GET' && pathname === '/projects/new') return sendHtml(newProjectPage(ctx));
   if (req.method === 'POST' && pathname === '/projects/new') {
     let fields = {}, file = null;
@@ -461,7 +587,17 @@ async function handle(req, res) {
     const clip_mode = ['auto', 'few', 'many'].includes(fields.clip_mode) ? fields.clip_mode : 'auto';
     if (!title) return sendHtml(newProjectPage(ctx, t(lang, 'err_generic')));
     const id = crypto.randomUUID();
-    if (file) {
+    if (fields.upload_id) {
+      const uploadId = String(fields.upload_id).replace(/[^\w-]/g, '');
+      const filename = String(fields.filename || 'video.mp4');
+      const duration = parseFloat(fields.duration_seconds) || null;
+      if (!/\.(mp4|mov|webm)$/i.test(filename) || !(await blobs.chunkCount(user.id + ':' + uploadId))) {
+        return sendHtml(newProjectPage(ctx, t(lang, 'err_file')));
+      }
+      await db.run(`INSERT INTO projects (id, user_id, title, source_type, source_path, source_url, duration_seconds, language_pref, clip_mode, status, created_at)
+        VALUES (?,?,?,?,?,?,?,?,?,'draft',?)`,
+        [id, user.id, title, 'upload', 'blob:' + user.id + ':' + uploadId, null, duration, language_pref, clip_mode, new Date().toISOString()]);
+    } else if (file) {
       if (!/\.(mp4|mov|webm)$/i.test(file.filename) || file.size === 0) {
         fs.unlink(file.path, () => {});
         return sendHtml(newProjectPage(ctx, t(lang, 'err_file')));
@@ -531,6 +667,16 @@ async function handle(req, res) {
   if (req.method === 'GET' && (mediaMatch || dlMatch)) {
     const clip = await db.get('SELECT * FROM clips WHERE id = ? AND user_id = ?', [(mediaMatch || dlMatch)[1], user.id]);
     if (!clip) { res.writeHead(404); return res.end('not found'); }
+    if (String(clip.file_path).startsWith('blob:')) {
+      const ref = clip.file_path.slice(5);
+      const n = await blobs.chunkCount(ref);
+      if (!n) { res.writeHead(404); return res.end('not found'); }
+      const headers = { 'Content-Type': 'video/mp4', 'Content-Length': await blobs.totalSize(ref) };
+      if (dlMatch) headers['Content-Disposition'] = 'attachment; filename="hookforge-clip.mp4"';
+      res.writeHead(200, headers);
+      for (let i = 0; i < n; i++) { const c = await blobs.getChunk(ref, i); if (c) res.write(c); }
+      return res.end();
+    }
     return sendFile(req, res, clip.file_path, dlMatch ? path.basename(clip.file_path) : null);
   }
 

@@ -1,1 +1,21 @@
-{"description":"HookForge + HookClip web MVP — one product, one account, one quota.","engines":{"node":">=22"},"name":"hookforge-web","optionalDependencies":{"pg":"^8.23.1"},"private":true,"scripts":{"dev":"node server.js","start":"node server.js"},"type":"commonjs","version":"0.1.0","dependencies":{"@neondatabase/serverless":"^1.2.1"}}
+{
+  "description": "HookForge + HookClip web MVP \u2014 one product, one account, one quota.",
+  "engines": {
+    "node": ">=22"
+  },
+  "name": "hookforge-web",
+  "optionalDependencies": {
+    "pg": "^8.23.1"
+  },
+  "private": true,
+  "scripts": {
+    "dev": "node server.js",
+    "start": "node server.js"
+  },
+  "type": "commonjs",
+  "version": "0.1.0",
+  "dependencies": {
+    "@neondatabase/serverless": "^1.2.1",
+    "@daytona/sdk": "0.240.0"
+  }
+}

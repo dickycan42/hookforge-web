@@ -108,6 +108,18 @@ const SCHEMA = [
      plan TEXT NOT NULL,
      created_at TEXT NOT NULL
    )`,
+  `CREATE TABLE IF NOT EXISTS blob_chunks (
+     ref_id TEXT NOT NULL,
+     idx INTEGER NOT NULL,
+     data TEXT NOT NULL,
+     PRIMARY KEY (ref_id, idx)
+   )`,
+  `CREATE TABLE IF NOT EXISTS job_worker (
+     job_id TEXT PRIMARY KEY,
+     token_hash TEXT NOT NULL,
+     sandbox_id TEXT,
+     created_at TEXT NOT NULL
+   )`,
   `CREATE INDEX IF NOT EXISTS idx_ledger_user_period ON quota_ledger (user_id, period)`,
   `CREATE INDEX IF NOT EXISTS idx_projects_user ON projects (user_id, created_at)`,
   `CREATE INDEX IF NOT EXISTS idx_clips_project ON clips (project_id, score)`,

@@ -25,13 +25,27 @@ let running = false;
 
 async function enqueue(jobId) {
   if (process.env.VERCEL) {
-    // Serverless has no ffmpeg/python engine: fail honestly + refund quota
-    // instead of leaving the job queued forever or crashing.
+    // Serverless has no ffmpeg/python engine: hand the job to an
+    // ephemeral Daytona sandbox (src/daytona.js). Link imports stay
+    // honestly unavailable (YouTube egress is blocked on Daytona).
     const job = await db.get('SELECT * FROM jobs WHERE id = ?', [jobId]);
     if (!job) return;
     const project = await db.get('SELECT * FROM projects WHERE id = ?', [job.project_id]);
     if (!project) return;
-    return failJob(job, project, 'Clip rendering is not available yet on this deployment — the render engine is still being set up. Your quota was refunded in full. The Hook text tool works now; please try clip rendering again soon.');
+    if (project.source_type === 'link') {
+      return failJob(job, project, 'Link import is not available yet — please upload the video file instead. Your quota was refunded in full.');
+    }
+    if (!process.env.DAYTONA_API_KEY) {
+      return failJob(job, project, 'Clip rendering is not available yet on this deployment — the render engine is still being set up. Your quota was refunded in full.');
+    }
+    try {
+      const daytona = require('./daytona');
+      await daytona.startJob(job, project);
+    } catch (e) {
+      console.error('[runner] daytona start failed', e);
+      return failJob(job, project, 'Could not start the render worker. Your quota was refunded in full; please try again soon.');
+    }
+    return;
   }
   queue.push(jobId);
   pump();
@@ -176,4 +190,4 @@ async function recover() {
   if (rows.length) { console.log('[runner] recovered ' + rows.length + ' queued job(s)'); pump(); }
 }
 
-module.exports = { enqueue, recover, probeDuration, PROTO };
+module.exports = { enqueue, recover, probeDuration, PROTO, failJob };
