@@ -30,6 +30,20 @@ function client() {
  * 20-minute job timeout before creating a new one. */
 async function cleanupOrphans() {
   try {
+    // Stale jobs (browser closed, test killed) never get polled, so
+    // their sandboxes look active forever. Fail + refund after 10 min.
+    const stale = await db.all(
+      "SELECT * FROM jobs WHERE status IN ('queued','running','finalizing') " +
+      "AND created_at < ?", [new Date(Date.now() - 10 * 60 * 1000).toISOString()]);
+    for (const j of stale) {
+      await db.run("UPDATE jobs SET status='failed', stage='failed', error=? WHERE id=?",
+        ['Processing timed out. Your quota was refunded in full.', j.id]);
+      if (j.quota_minutes) {
+        const quota = require('./quota');
+        await quota.refund(j.user_id, j.id, j.quota_minutes).catch(() => {});
+      }
+      console.log('[daytona] stale job failed', j.id);
+    }
     const active = new Set((await db.all(
       "SELECT w.sandbox_id FROM job_worker w JOIN jobs j ON j.id = w.job_id " +
       "WHERE j.status IN ('queued','running','finalizing') AND w.sandbox_id IS NOT NULL"))
