@@ -38,6 +38,18 @@ async function enqueue(jobId) {
     }
     try {
       const daytona = require('./daytona');
+      if (project.source_type === 'link') {
+        /* Web-side import first (resolve+download on Vercel egress,
+         * chunked into Neon, then render sandbox as an upload);
+         * sandbox import is the fallback — its googlevideo egress
+         * resets from most sandbox IPs (live 10/12). */
+        const ytimport = require('./ytimport');
+        const r = await ytimport.startOrContinue(job, project, 45000);
+        if (r === 'importing' || r === 'started') return;
+        const freshProject = await db.get('SELECT * FROM projects WHERE id = ?', [project.id]);
+        await daytona.startJob(job, freshProject || project);
+        return;
+      }
       await daytona.startJob(job, project);
     } catch (e) {
       console.error('[runner] daytona start failed', e);

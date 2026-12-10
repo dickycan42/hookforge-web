@@ -111,14 +111,22 @@ async function viaPot(id, log) {
     ] : []),
   ];
   for (const att of attempts) {
-    const page = await fetch('https://www.youtube.com/watch?v=' + id, {
-      dispatcher: getDispatcher(),
-      headers: { 'User-Agent': POT_CLIENTS[0].ua, 'Accept-Language': 'en-US',
-        ...(att.pageCookies ? { Cookie: att.pageCookies } : {}) } });
-    const html = await page.text();
-    const vd = (html.match(/"visitorData":"([^"]+)"/) || [])[1];
-    const sessionCookies = (page.headers.getSetCookie ? page.headers.getSetCookie() : [])
-      .map(c => c.split(';')[0]).join('; ');
+    /* visitorData from youtubei.googleapis.com (the host that passes
+     * from sandbox/VM egress; www player gets LOGIN_REQUIRED from
+     * datacenter IPs). Mint + spend both happen here on the web side,
+     * so the token binding matches this egress. */
+    let vd = '';
+    try {
+      const vr = await fetchJson('https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false', {
+        method: 'POST', dispatcher: getDispatcher(),
+        headers: { 'Content-Type': 'application/json', 'User-Agent': 'Mozilla/5.0',
+          ...(att.pageCookies ? { Cookie: att.pageCookies } : {}) },
+        body: JSON.stringify({ context: { client: { clientName: 'WEB',
+          clientVersion: '2.20260817.01.00', hl: 'en', gl: 'US' } }, videoId: id }),
+      }, 15000);
+      vd = ((vr.json || {}).responseContext || {}).visitorData || '';
+    } catch (e) { log.push(att.name + ' vd: ' + e.message); }
+    const sessionCookies = '';
     if (!vd) { log.push(att.name + ': no visitorData'); continue; }
     let poToken;
     try { poToken = await mintPoToken(vd); } catch (e) { log.push(att.name + ' mint: ' + e.message); continue; }
@@ -131,7 +139,7 @@ async function viaPot(id, log) {
           'X-Goog-Visitor-Id': vd,
           Cookie: att.playerCookies === 'session' ? sessionCookies : att.playerCookies };
         if (att.auth) Object.assign(headers, cookieAuthHeaders());
-        const r = await fetchJson('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+        const r = await fetchJson('https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false', {
           method: 'POST', headers, dispatcher: getDispatcher(),
           body: JSON.stringify({
             context: { client: { ...client, userAgent: ua, hl: 'en', gl: 'US', visitorData: vd } },
@@ -301,13 +309,13 @@ async function viaPiped(id, log) {
   return null;
 }
 
-async function resolve(url) {
+async function resolve(url, fast) {
   const id = videoId(url);
   if (!id) throw new Error('LINK_INVALID: that does not look like a YouTube link.');
   const log = [];
   const acct = accountCookies();
   log.push(acct ? `cookies:${acct.format}x${acct.count}${acct.sapisid ? '+sap' : ''}` : 'cookies:none');
-  for (const fn of [viaPot, viaInnertube, viaCobalt, viaInvidious, viaPiped]) {
+  for (const fn of (fast ? [viaPot] : [viaPot, viaInnertube, viaCobalt, viaInvidious, viaPiped])) {
     const got = await fn(id, log).catch(e => { log.push(fn.name + ': ' + String(e.message).split('\n')[0].slice(0, 90)); return null; });
     if (got && got.url) { got.log = log; return got; }
   }
@@ -381,11 +389,25 @@ async function startOrContinue(job, project, budgetMs) {
   let meta = null;
   const metaChunk = await blobs.getChunk(metaRef, 0);
   if (metaChunk) { try { meta = JSON.parse(metaChunk.toString()); } catch {} }
+  if (meta && meta.webFailed) return 'web-failed';
+  try {
+  return await startOrContinueInner(job, project, budgetMs, ref, metaRef, meta);
+  } catch (e) {
+    if (/LINK_TOO_LONG|Not enough quota/.test(String(e && e.message))) throw e;
+    console.log('[ytimport] web import failed, sandbox fallback:', String(e && e.message).slice(0, 300));
+    await blobs.putChunk(metaRef, 0, Buffer.from(JSON.stringify(
+      { webFailed: true, webLog: String(e && e.message).slice(0, 300) }))).catch(() => {});
+    await blobs.deleteRef(ref).catch(() => {});
+    await blobs.deleteRef(job.id + ':importaudio').catch(() => {});
+    return 'web-failed';
+  }
+}
+async function startOrContinueInner(job, project, budgetMs, ref, metaRef, meta) {
   if (!meta) {
     await db.run("UPDATE jobs SET status='running', stage='import', started_at=COALESCE(started_at,?) WHERE id=?",
       [new Date().toISOString(), job.id]);
     await db.run("UPDATE projects SET status='processing' WHERE id=?", [project.id]);
-    const got = await resolve(project.source_url);
+    const got = await resolve(project.source_url, true);
     console.log('[ytimport] resolved via', got.via, 'duration', got.duration, 'height', got.height);
     console.log('[ytimport] resolve log:', (got.log || []).join(' | '));
     if (got.duration && got.duration > MAX_MINUTES * 60) {

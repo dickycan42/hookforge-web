@@ -1126,7 +1126,15 @@ def plan_caption_positions(src, phrases, ranges, keypoints, vw, vh):
     A phrase moves up only when its lower band looks text-like AND the
     upper band is less text-like; if both are busy the less busy wins.
     Returns (positions, info) with a per-phrase log for run-v4.json."""
-    import cv2
+    try:
+        import cv2
+    except Exception:
+        # Sandbox may lack OpenCV (pip externally-managed): captions
+        # stay in the default lower band instead of killing the render.
+        return ["lower"] * len(phrases), {"phrases": len(phrases),
+                "moved_phrases": 0, "moved_events": 0, "flips": 0,
+                "smoothed": 0, "threshold": CAP_TEXT_THRESHOLD,
+                "details": [], "note": "cv2 unavailable; default position"}
     crop_w = int(vh * 9 / 16)
     info = {"phrases": len(phrases), "moved_phrases": 0, "moved_events": 0,
             "flips": 0, "smoothed": 0, "threshold": CAP_TEXT_THRESHOLD,

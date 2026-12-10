@@ -194,8 +194,20 @@ async function pollJob(job) {
   }
   if (!process.env.DAYTONA_API_KEY) return;
   const row = await db.get('SELECT sandbox_id FROM job_worker WHERE job_id = ?', [job.id]);
-  if (!row || !row.sandbox_id) return;
   const project = await db.get('SELECT * FROM projects WHERE id = ?', [job.project_id]);
+  if (!row || !row.sandbox_id) {
+    if (project && project.source_type === 'link' && job.status === 'running') {
+      try {
+        const ytimport = require('./ytimport');
+        const r = await ytimport.startOrContinue(job, project, 40000);
+        if (r === 'web-failed') await startJob(job, project);
+      } catch (e) {
+        const runner = require('./runner');
+        await runner.failJob(job, project, String(e && e.message || e).slice(0, 400));
+      }
+    }
+    return;
+  }
   let sandbox;
   try {
     sandbox = await client().get(row.sandbox_id);
