@@ -69,9 +69,10 @@ async function startJob(job, project) {
   await cleanupOrphans();
   const token = crypto.randomBytes(32).toString('hex');
   const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+  const prevWorker = await db.get('SELECT attempts FROM job_worker WHERE job_id = ?', [job.id]).catch(() => null);
   await db.run('DELETE FROM job_worker WHERE job_id = ?', [job.id]);
-  await db.run('INSERT INTO job_worker (job_id, token_hash, sandbox_id, created_at) VALUES (?,?,?,?)',
-    [job.id, tokenHash, null, new Date().toISOString()]);
+  await db.run('INSERT INTO job_worker (job_id, token_hash, sandbox_id, created_at, attempts) VALUES (?,?,?,?,?)',
+    [job.id, tokenHash, null, new Date().toISOString(), (prevWorker && prevWorker.attempts) || 0]);
 
   const topn = project.clip_mode === 'few' ? 3 : project.clip_mode === 'many' ? 8 : 5;
   /* Mint PO token here (Vercel can reach youtube.com/google.com for
@@ -266,6 +267,27 @@ async function pollJob(job) {
     }
     const dead = out.includes('NOT_RUNNING');
     if ((status && status.state === 'failed') || dead) {
+      /* Link import is egress-IP lottery: resolve/download can reset
+       * from one sandbox and sail through from the next (live 10/12).
+       * Restart in a fresh sandbox up to 3 times before failing the
+       * user; quota is only charged after a successful import. */
+      const errText = String((status && status.error) || '');
+      if (project.source_type === 'link' && /LINK_IMPORT_FAILED/.test(errText)) {
+        const w = await db.get('SELECT attempts FROM job_worker WHERE job_id = ?', [job.id]).catch(() => null);
+        const attempts = (w && w.attempts) || 0;
+        if (attempts < 3) {
+          console.log('[daytona] link import failed, fresh-sandbox restart', attempts + 1, 'job', job.id);
+          await sandbox.delete().catch(() => {});
+          await db.run('UPDATE job_worker SET attempts=? WHERE job_id=?', [attempts + 1, job.id]).catch(() => {});
+          const now = new Date().toISOString();
+          await db.run("UPDATE jobs SET status='running', stage='import', error=NULL, created_at=?, started_at=? WHERE id=?",
+            [now, now, job.id]);
+          await db.run("UPDATE projects SET status='processing' WHERE id=?", [project.id]);
+          const freshJob = await db.get('SELECT * FROM jobs WHERE id = ?', [job.id]);
+          await startJob(freshJob, project);
+          return;
+        }
+      }
       const runner = require('./runner');
       const msg = status && status.error
         ? 'Processing failed in the clip engine. [' + String(status.error).slice(0, 300) + ']'

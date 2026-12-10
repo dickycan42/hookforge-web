@@ -16,8 +16,8 @@ function curlFetch(url, opts = {}) {
     /* Small mint/player calls: fail fast, withRetry above handles
      * backoff (nested curl retries made one mint take >10 min).
      * Downloads pass opts.big for a long window. */
-    const args = ['-sS', '-L', '--connect-timeout', '10',
-      '--max-time', String(opts.big ? 300 : 25),
+    const args = ['-sS', '-L', '--connect-timeout', '10', ...(opts.extra || []),
+      '--max-time', String(opts.maxTime || (opts.big ? 300 : 25)),
       '--retry', opts.big ? '2' : '0', '--retry-all-errors', '--retry-delay', '2', '-D', '-'];
     if (opts.method === 'POST') args.push('-X', 'POST');
     for (const [k, v] of Object.entries(opts.headers || {})) args.push('-H', k + ': ' + v);
@@ -50,6 +50,7 @@ function curlFetch(url, opts = {}) {
     });
   });
 }
+const nativeFetch = globalThis.fetch;
 const fetch = curlFetch;
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
@@ -254,52 +255,87 @@ async function resolve(id) {
           .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
         const avc = vids.find(f => /avc1/.test(f.mimeType)) || vids[0];
         const mp4a = auds.find(f => /mp4a/.test(f.mimeType)) || auds[0];
-        if (avc && mp4a) return { url: avc.url, audioUrl: mp4a.url, duration: dur, via: att.name + '/' + c.clientName, height: avc.height };
+        if (avc && mp4a) return { url: avc.url, audioUrl: mp4a.url, duration: dur, via: att.name + '/' + c.clientName, height: avc.height, pot: poToken };
         if (muxed.length) { muxed.sort((a, b) => (b.height || 0) - (a.height || 0));
-          return { url: muxed[0].url, duration: dur, via: att.name + '/' + c.clientName + '-muxed', height: muxed[0].height }; }
+          return { url: muxed[0].url, duration: dur, via: att.name + '/' + c.clientName + '-muxed', height: muxed[0].height, pot: poToken }; }
       } catch (e) { log.push(`${att.name}/${c.clientName}:${causeOf(e)}`); }
     }
   }
   throw new Error('[' + log.join(' | ').slice(0, 280) + '] YouTube refused this video');
 }
 
-async function download(url, dest) {
+async function download(url, dest, pot) {
   const acct = accountCookies();
-  const hdrs = { 'User-Agent': UA, Referer: 'https://www.youtube.com/',
-    ...(acct ? { Cookie: acct.header } : {}) };
-  /* googlevideo resets long transfers from sandbox egress; ranged
-   * 2MB chunks with per-chunk retry get through. */
-  const probe = await withRetry('download-probe', async () => {
-    const r = await fetch(url, { big: true, headers: { ...hdrs, Range: 'bytes=0-1023' } });
-    if (r.status !== 206 && !r.ok) throw new Error('probe HTTP ' + r.status);
-    const total = Number((r.headers.get('content-range') || '').split('/')[1]) || 0;
-    return { total, first: Buffer.from(await r.arrayBuffer()) };
-  }, 6);
-  if (!probe.total) { /* server ignored Range: whole body already here */
-    if (probe.first.length < 10000) throw new Error('download too small ' + probe.first.length);
-    fs.writeFileSync(dest, probe.first);
-    console.log('downloaded', dest, probe.first.length);
-    return probe.first.length;
+  /* googlevideo resets from some sandbox egress IPs (live 10/12:
+   * resolve OK, probe reset on every retry, while another sandbox
+   * downloaded fine). Probe several transports once each; whichever
+   * answers 206 carries the chunks. If all reset, fail fast so the
+   * web side restarts the job in a fresh sandbox (new egress IP). */
+  let manifestUrl = url;
+  try { const u = new URL(url); u.hostname = 'manifest.googlevideo.com'; manifestUrl = u.toString(); } catch {}
+  const variants = [
+    { name: 'curl-ck', url, headers: { 'User-Agent': UA, Referer: 'https://www.youtube.com/',
+      ...(acct ? { Cookie: acct.header } : {}) } },
+    { name: 'curl-plain', url, headers: { 'User-Agent': UA } },
+    { name: 'curl-h1v4', url, headers: { 'User-Agent': UA }, extra: ['--http1.1', '-4'] },
+    { name: 'node', url, headers: { 'User-Agent': UA }, node: true },
+    ...(pot ? [{ name: 'curl-pot', url: url + '&pot=' + encodeURIComponent(pot),
+      headers: { 'User-Agent': UA } }] : []),
+    { name: 'curl-manifest', url: manifestUrl, headers: { 'User-Agent': UA } },
+  ];
+  async function ranged(v, range, maxTime) {
+    if (v.node) {
+      const r = await nativeFetch(v.url, { headers: { ...v.headers, Range: range },
+        signal: AbortSignal.timeout((maxTime || 60) * 1000) });
+      const buf = Buffer.from(await r.arrayBuffer());
+      return { status: r.status, total: Number((r.headers.get('content-range') || '').split('/')[1]) || 0, buf };
+    }
+    const r = await fetch(v.url, { big: true, maxTime: maxTime || 300, extra: v.extra,
+      headers: { ...v.headers, Range: range } });
+    return { status: r.status,
+      total: Number((r.headers.get('content-range') || '').split('/')[1]) || 0,
+      buf: Buffer.from(await r.arrayBuffer()) };
+  }
+  const fails = [];
+  let chosen = null, total = 0, first = null;
+  for (const v of variants) {
+    try {
+      const pr = await ranged(v, 'bytes=0-1023', 20);
+      if ((pr.status === 206 || pr.status === 200) && pr.buf.length) {
+        chosen = v; total = pr.total; first = pr.buf;
+        console.log('download variant', v.name, 'probe', pr.status, 'total', total);
+        break;
+      }
+      fails.push(v.name + ':http' + pr.status);
+    } catch (e) {
+      const m = String(e.message || e);
+      fails.push(v.name + ':' + (/reset/i.test(m) ? 'reset' : /timed? ?out/i.test(m) ? 'timeout' : m.slice(0, 40)));
+    }
+  }
+  if (!chosen) throw new Error('download-probe [' + fails.join(' ') + ']');
+  if (!total) {
+    if (first.length < 10000) throw new Error('download too small ' + first.length);
+    fs.writeFileSync(dest, first);
+    console.log('downloaded', dest, first.length, 'via', chosen.name);
+    return first.length;
   }
   const CH = 2 * 1024 * 1024;
   const fd = fs.openSync(dest, 'w');
   let done = 0;
   try {
-    for (let start = 0; start < probe.total; start += CH) {
-      const end = Math.min(probe.total - 1, start + CH - 1);
+    for (let start = 0; start < total; start += CH) {
+      const end = Math.min(total - 1, start + CH - 1);
       const buf = await withRetry('download-chunk@' + start, async () => {
-        const r = await fetch(url, { big: true,
-          headers: { ...hdrs, Range: `bytes=${start}-${end}` } });
+        const r = await ranged(chosen, `bytes=${start}-${end}`, 120);
         if (r.status !== 206) throw new Error('chunk HTTP ' + r.status);
-        const b = Buffer.from(await r.arrayBuffer());
-        if (b.length !== end - start + 1) throw new Error('chunk len ' + b.length);
-        return b;
-      }, 8);
+        if (r.buf.length !== end - start + 1) throw new Error('chunk len ' + r.buf.length);
+        return r.buf;
+      }, 5);
       fs.writeSync(fd, buf, 0, buf.length, start);
       done += buf.length;
     }
   } finally { fs.closeSync(fd); }
-  console.log('downloaded', dest, done, 'of', probe.total);
+  console.log('downloaded', dest, done, 'of', total, 'via', chosen.name);
   return done;
 }
 
@@ -316,8 +352,8 @@ try {
   }
   if (!got) throw lastErr;
   if (got.duration && got.duration > 30 * 60) throw new Error('LINK_TOO_LONG over 30 minutes');
-  await download(got.url, path.join(HERE, 'input.mp4'));
-  if (got.audioUrl) await download(got.audioUrl, path.join(HERE, 'input-audio.m4a'));
+  await download(got.url, path.join(HERE, 'input.mp4'), got.pot);
+  if (got.audioUrl) await download(got.audioUrl, path.join(HERE, 'input-audio.m4a'), got.pot);
   fs.writeFileSync(path.join(HERE, 'import-meta.json'),
     JSON.stringify({ duration: got.duration, via: got.via, height: got.height }));
   console.log('import done via', got.via, 'duration', got.duration);

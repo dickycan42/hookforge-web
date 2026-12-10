@@ -174,6 +174,7 @@ async function init() {
   }
   for (const stmt of SCHEMA) await run(stmt);
   try { await run('ALTER TABLE clips ADD COLUMN file_size INTEGER'); } catch {}
+  try { await run('ALTER TABLE job_worker ADD COLUMN attempts INTEGER DEFAULT 0'); } catch {}
   return driver;
 }
 
