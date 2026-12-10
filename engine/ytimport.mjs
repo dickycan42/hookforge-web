@@ -129,9 +129,16 @@ async function mintPoToken(contentBinding) {
       const it = await fetch(buildURL('GenerateIT'), { method: 'POST', headers: getHeaders(),
         body: JSON.stringify(['O43z0dpjhgX20SCx4KAo', botguardResponse]) });
       const j = await it.json().catch(() => null);
-      if (!it.ok || !Array.isArray(j) || !j[0]) throw new Error('http=' + it.status);
+      if (!it.ok || !Array.isArray(j) || (!j[0] && !j[3])) throw new Error('http=' + it.status);
       return j;
     });
+  /* att/get challenge (the only one reachable from sandbox egress;
+   * www.youtube.com homepage is reset there) yields no integrity
+   * token, only a websafe fallback token. That fallback works as the
+   * player poToken directly (proven 10/12), and it is minted on the
+   * same egress that spends it. */
+  if (!integrityToken) { console.log('using websafe fallback token len=' + websafeFallbackToken.length);
+    return websafeFallbackToken; }
   const minter = await WebPoMinter.create(
     { integrityToken, estimatedTtlSecs, mintRefreshThreshold, websafeFallbackToken }, webPoSignalOutput);
   return minter.mintAsWebsafeString(contentBinding);
@@ -170,65 +177,88 @@ function accountCookies() {
 }
 const causeOf = (e) => String(e?.message || e?.cause?.code || e).slice(0, 110);
 
+/* visitorData for THIS egress IP: youtubei player returns it in
+ * responseContext even when unplayable. PO token must bind it. */
+async function fetchVisitorData(id) {
+  return withRetry('visitorData', async () => {
+    const r = await fetch('https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'User-Agent': 'Mozilla/5.0' },
+      body: JSON.stringify({ context: { client: { clientName: 'WEB',
+        clientVersion: '2.20260817.01.00', hl: 'en', gl: 'US' } }, videoId: id }) });
+    const vd = (await r.json().catch(() => ({})))?.responseContext?.visitorData || '';
+    if (!vd) throw new Error('no visitorData http=' + r.status);
+    return vd;
+  }, 4);
+}
+
 async function resolve(id) {
   const log = [];
   const acct = accountCookies();
   log.push(acct ? 'cookies:x' + acct.count : 'cookies:none');
+  /* Order matters (live 10/12): a PO token minted on Vercel and spent
+   * from the sandbox egress gets LOGIN_REQUIRED — mint and spend must
+   * share one egress. So sandbox-minted (bound to sandbox-fetched
+   * visitorData) goes first; web-minted HF_POT/HF_VD is fallback, then
+   * both again with the spare-account cookies. */
+  let sbPot = null, sbVd = '';
   const attempts = [
-    { name: 'pot-only', pageCookies: null, playerCookies: 'session' },
-    ...(acct ? [{ name: 'pot+acct', pageCookies: acct.header, playerCookies: acct.header }] : []),
+    { name: 'sb', cookies: '', mint: true },
+    ...(process.env.HF_POT ? [{ name: 'web', cookies: '', mint: false }] : []),
+    ...(acct ? [{ name: 'sb+ck', cookies: acct.header, mint: true }] : []),
+    ...(acct && process.env.HF_POT ? [{ name: 'web+ck', cookies: acct.header, mint: false }] : []),
   ];
   for (const att of attempts) {
-  /* www.youtube.com watch page is connection-reset from sandbox;
-   * videoId is the PO-token content binding (proven 03:26 job). */
-  const vd = process.env.HF_VD || id;
-  const sessionCookies = '';
-  const cookies = att.playerCookies === 'session' ? sessionCookies : att.playerCookies;
-  let poToken = process.env.HF_POT || '';
-  if (poToken) log.push(att.name + ': using web-minted POT len=' + poToken.length);
-  else {
-    try { poToken = await mintPoToken(vd); }
-    catch (e) { log.push(att.name + ' mint: ' + causeOf(e)); continue; }
-  }
-  log.push(att.name + ': minted len=' + poToken.length);
-  console.log('pot minted', poToken.length);
-  for (const c of CLIENTS) {
-    const { ua, cn, ...client } = c;
-    let r;
-    try {
-    r = await withRetry('player ' + c.clientName, async () => {
-      const rr = await fetch('https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'User-Agent': ua,
-        'X-YouTube-Client-Name': String(cn), 'X-YouTube-Client-Version': c.clientVersion,
-        ...(vd !== id ? { 'X-Goog-Visitor-Id': vd } : {}), Cookie: cookies },
-      body: JSON.stringify({
-        context: { client: { ...client, userAgent: ua, hl: 'en', gl: 'US',
-          ...(vd !== id ? { visitorData: vd } : {}) } },
-        videoId: id, serviceIntegrityDimensions: { poToken },
-        playbackContext: { contentPlaybackContext: { html5Preference: 'HTML5_PREF_WANTS' } } }) });
-      if (rr.status >= 500) throw new Error('http=' + rr.status);
-      return rr;
-    }, 4);
-    const d = await r.json().catch(() => ({}));
-    const sd = d.streamingData || {};
-    const adaptive = (sd.adaptiveFormats || []).filter(f => f.url);
-    const muxed = (sd.formats || []).filter(f => f.url);
-    console.log(c.clientName, r.status, d.playabilityStatus?.status, 'adaptive', adaptive.length, 'muxed', muxed.length);
-    log.push(`${att.name} ${c.clientName}: ${r.status} ${d.playabilityStatus?.status || ''} adaptive=${adaptive.length} muxed=${muxed.length}`);
-    if (d.playabilityStatus?.status !== 'OK') continue;
-    const dur = Number(d.videoDetails?.lengthSeconds) || null;
-    const vids = adaptive.filter(f => /^video\//.test(f.mimeType || '') && (f.height || 0) <= 720)
-      .sort((a, b) => (b.height || 0) - (a.height || 0));
-    const auds = adaptive.filter(f => /^audio\//.test(f.mimeType || ''))
-      .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
-    const avc = vids.find(f => /avc1/.test(f.mimeType)) || vids[0];
-    const mp4a = auds.find(f => /mp4a/.test(f.mimeType)) || auds[0];
-    if (avc && mp4a) return { url: avc.url, audioUrl: mp4a.url, duration: dur, via: att.name + '/' + c.clientName, height: avc.height };
-    if (muxed.length) { muxed.sort((a, b) => (b.height || 0) - (a.height || 0));
-      return { url: muxed[0].url, duration: dur, via: att.name + '/' + c.clientName + '-muxed', height: muxed[0].height }; }
-    } catch (e) { log.push(`${att.name} ${c.clientName}: ${causeOf(e)}`); }
-  }
+    let vd, poToken;
+    if (att.mint) {
+      if (!sbPot) {
+        try {
+          sbVd = await fetchVisitorData(id).catch(() => '');
+          sbPot = await mintPoToken(sbVd || id);
+          log.push('sb mint len=' + sbPot.length + ' vd=' + sbVd.length);
+        } catch (e) { log.push('sb mint: ' + causeOf(e)); sbPot = ''; }
+      }
+      if (!sbPot) continue;
+      vd = sbVd; poToken = sbPot;
+    } else {
+      vd = process.env.HF_VD || ''; poToken = process.env.HF_POT;
+    }
+    for (const c of CLIENTS) {
+      const { ua, cn, ...client } = c;
+      try {
+        const r = await withRetry('player ' + c.clientName, async () => {
+          const rr = await fetch('https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'User-Agent': ua,
+              'X-YouTube-Client-Name': String(cn), 'X-YouTube-Client-Version': c.clientVersion,
+              ...(vd ? { 'X-Goog-Visitor-Id': vd } : {}), Cookie: att.cookies },
+            body: JSON.stringify({
+              context: { client: { ...client, userAgent: ua, hl: 'en', gl: 'US',
+                ...(vd ? { visitorData: vd } : {}) } },
+              videoId: id, serviceIntegrityDimensions: { poToken },
+              playbackContext: { contentPlaybackContext: { html5Preference: 'HTML5_PREF_WANTS' } } }) });
+          if (rr.status >= 500) throw new Error('http=' + rr.status);
+          return rr;
+        }, 4);
+        const d = await r.json().catch(() => ({}));
+        const sd = d.streamingData || {};
+        const adaptive = (sd.adaptiveFormats || []).filter(f => f.url);
+        const muxed = (sd.formats || []).filter(f => f.url);
+        const st = d.playabilityStatus?.status || '';
+        console.log(att.name, c.clientName, r.status, st, 'adaptive', adaptive.length, 'muxed', muxed.length);
+        log.push(`${att.name}/${c.clientName}:${st || r.status}/a${adaptive.length}`);
+        if (st !== 'OK') continue;
+        const dur = Number(d.videoDetails?.lengthSeconds) || null;
+        const vids = adaptive.filter(f => /^video\//.test(f.mimeType || '') && (f.height || 0) <= 720)
+          .sort((a, b) => (b.height || 0) - (a.height || 0));
+        const auds = adaptive.filter(f => /^audio\//.test(f.mimeType || ''))
+          .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+        const avc = vids.find(f => /avc1/.test(f.mimeType)) || vids[0];
+        const mp4a = auds.find(f => /mp4a/.test(f.mimeType)) || auds[0];
+        if (avc && mp4a) return { url: avc.url, audioUrl: mp4a.url, duration: dur, via: att.name + '/' + c.clientName, height: avc.height };
+        if (muxed.length) { muxed.sort((a, b) => (b.height || 0) - (a.height || 0));
+          return { url: muxed[0].url, duration: dur, via: att.name + '/' + c.clientName + '-muxed', height: muxed[0].height }; }
+      } catch (e) { log.push(`${att.name}/${c.clientName}:${causeOf(e)}`); }
+    }
   }
   throw new Error('[' + log.join(' | ').slice(0, 280) + '] YouTube refused this video');
 }
@@ -279,7 +309,7 @@ if (!m) { writeStatus({ state: 'failed', error: 'LINK_INVALID' }); process.exit(
 try {
   writeStatus({ state: 'running', stage: 'import' });
   let got = null, lastErr = null;
-  for (let i = 0; i < 4 && !got; i++) {
+  for (let i = 0; i < 2 && !got; i++) {
     try { got = await resolve(m[1]); }
     catch (e) { lastErr = e; console.log('resolve try', i, 'failed', e.message, e.cause?.code || '');
       await sleep(4000 * (i + 1)); }
